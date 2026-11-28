@@ -46,7 +46,11 @@ public static class RegistryGuard
                 RedirectStandardError = true
             });
             if (proc == null) return false;
-            proc.WaitForExit(3000);
+            if (!proc.WaitForExit(5000))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                return false;
+            }
             return proc.ExitCode == 0;
         }
         catch

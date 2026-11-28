@@ -254,4 +254,60 @@ public sealed class KioskLifecycleE2eTests
             RegistryGuard.RestoreCleanState();
         }
     }
+
+    [Fact]
+    public async Task E2E15_HardKillFollowedByBatchRecoveryScript_ClearsNoCloseRunHooksAndTasks()
+    {
+        if (!RegistryGuard.AllowRegistryMutation) return;
+
+        RegistryGuard.RestoreCleanState();
+        await using var server = await FakeCbtServer.StartAsync();
+        using var host = new ExamAppHost(preferDebug: false);
+
+        try
+        {
+            var cfg = ExamAppHost.CreateE2eConfig($"{server.BaseUrl}/login", kioskMode: true);
+            cfg.Security.ProcessBlacklist.Clear();
+            host.Configure(embeddedConfig: cfg);
+            host.Launch(devSafe: false);
+
+            await WaitForExamWindowAsync(host, TimeSpan.FromSeconds(30));
+
+            Assert.True(File.Exists(Constants.UserRecoveryCmdPath));
+            Assert.True(WindowsLockdownRecovery.HasRegistryValue(Constants.RunSubKey, Constants.UserRunValueName, useHklm: false));
+
+            host.KillHard();
+
+            using (var cmd = Process.Start(new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                Arguments = $"/d /c \"{Constants.UserRecoveryCmdPath}\"",
+                UseShellExecute = false,
+                CreateNoWindow = true
+            }))
+            {
+                Assert.NotNull(cmd);
+                Assert.True(cmd!.WaitForExit(10_000));
+            }
+
+            // Allow detached restore-kiosk.ps1 child a brief moment to finish scheduled task / file deletion
+            await Task.Delay(1500);
+
+            Assert.Null(RegistryGuard.ReadDword(false, Constants.ExplorerPolicySubKey, "NoClose"));
+            Assert.Null(RegistryGuard.ReadDword(false, Constants.ExplorerPolicySubKey, "NoLogoff"));
+            Assert.Null(RegistryGuard.ReadDword(false, Constants.SystemPolicySubKey, "DisableTaskMgr"));
+            Assert.False(WindowsLockdownRecovery.HasRegistryValue(Constants.RunSubKey, Constants.UserRunValueName, useHklm: false));
+            Assert.False(RegistryGuard.ScheduledTaskExists());
+            Assert.False(RegistryGuard.ScheduledTaskExists(Constants.UserRecoveryScheduledTaskName));
+        }
+        catch
+        {
+            ExamAppHost.CaptureFailureScreenshot("E2E15_HardKillBatchRecovery");
+            throw;
+        }
+        finally
+        {
+            RegistryGuard.RestoreCleanState();
+        }
+    }
 }

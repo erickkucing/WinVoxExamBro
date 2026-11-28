@@ -167,6 +167,9 @@ public static class Constants
     /// <summary>Scheduled task name for automatic boot/logon recovery after hard power-off.</summary>
     public const string RecoveryScheduledTaskName = "LouisVoxExamBro_EmergencyRecovery";
 
+    /// <summary>Scheduled task name for current-user logon recovery when standard users lack elevation.</summary>
+    public const string UserRecoveryScheduledTaskName = "LouisVoxExamBro_UserRecovery";
+
     /// <summary>Machine-wide recovery directory under ProgramData accessible by SYSTEM at boot.</summary>
     public static string SystemRecoveryDirectory =>
         Path.Combine(
@@ -180,6 +183,28 @@ public static class Constants
     /// <summary>Self-contained PowerShell recovery script executed by Scheduled Task at boot/logon.</summary>
     public static string SystemRecoveryScriptPath =>
         Path.Combine(SystemRecoveryDirectory, "restore-kiosk.ps1");
+
+    /// <summary>Fast native batch recovery script under ProgramData executed before Explorer shell loads.</summary>
+    public static string SystemRecoveryCmdPath =>
+        Path.Combine(SystemRecoveryDirectory, "restore-kiosk.cmd");
+
+    /// <summary>User-writable recovery directory under LocalAppData for Standard User resilience.</summary>
+    public static string UserRecoveryDirectory =>
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            AppName, "recovery");
+
+    /// <summary>User-writable recovery state file inside LocalAppData recovery folder.</summary>
+    public static string UserRecoveryFilePath =>
+        Path.Combine(UserRecoveryDirectory, "recovery.json");
+
+    /// <summary>User-writable PowerShell recovery script inside LocalAppData.</summary>
+    public static string UserRecoveryScriptPath =>
+        Path.Combine(UserRecoveryDirectory, "restore-kiosk.ps1");
+
+    /// <summary>User-writable native batch recovery script inside LocalAppData.</summary>
+    public static string UserRecoveryCmdPath =>
+        Path.Combine(UserRecoveryDirectory, "restore-kiosk.cmd");
 
     /// <summary>Crash-recovery state file under LocalAppData.</summary>
     public static string RecoveryFilePath =>
@@ -233,4 +258,9 @@ public static class Constants
     public const string SystemPolicySubKey = @"Software\Microsoft\Windows\CurrentVersion\Policies\System";
     public const string ExplorerPolicySubKey = @"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
     public const string GroupPolicyExplorerSubKey = @"Software\Policies\Microsoft\Windows\Explorer";
+    public const string RunSubKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    public const string RunOnceSubKey = @"Software\Microsoft\Windows\CurrentVersion\RunOnce";
+    public const string UserRunValueName = "LouisVoxExamBroRecovery";
+    public const string MachineRunOnceValueName = "!LouisVoxExamBroRecovery";
+    public const string MachineRunOnceAltValueName = "LouisVoxExamBroRecovery";
 }

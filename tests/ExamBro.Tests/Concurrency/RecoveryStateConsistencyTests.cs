@@ -68,4 +68,79 @@ public class RecoveryStateConsistencyTests
             Directory.Delete(tempDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void BuildScheduledTaskXml_UsesQueuePolicy_AndRunsFastBatchBeforePowerShell()
+    {
+        string xml = RecoveryState.BuildScheduledTaskXml(@"C:\ProgramData\LouisVox ExamBro\recovery\restore-kiosk.ps1");
+
+        Assert.Contains("<MultipleInstancesPolicy>Queue</MultipleInstancesPolicy>", xml);
+        Assert.DoesNotContain("IgnoreNew", xml);
+
+        int cmdIdx = xml.IndexOf("<Command>cmd.exe</Command>", StringComparison.OrdinalIgnoreCase);
+        int psIdx = xml.IndexOf("<Command>powershell.exe</Command>", StringComparison.OrdinalIgnoreCase);
+        Assert.True(cmdIdx >= 0 && psIdx > cmdIdx,
+            "Fast native cmd.exe batch cleanup must execute BEFORE powershell.exe in Scheduled Task Actions.");
+        Assert.Contains("restore-kiosk.cmd", xml, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("restore-kiosk.ps1", xml, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void BuildPowerShellRecoveryScript_CleansRunHooks_BroadcastsPolicySettingChange_AndRefreshesStartMenu()
+    {
+        var state = new RecoveryState
+        {
+            UserSid = "S-1-5-21-100-200-300-1001",
+            UserHivePath = @"C:\Users\Student\NTUSER.DAT"
+        };
+
+        string script = state.BuildPowerShellRecoveryScript();
+
+        Assert.Contains("LouisVoxExamBroRecovery", script);
+        Assert.Contains("!LouisVoxExamBroRecovery", script);
+        Assert.Contains(@"Software\Microsoft\Windows\CurrentVersion\Run", script, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(@"Software\Microsoft\Windows\CurrentVersion\RunOnce", script, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("LouisVoxExamBro_UserRecovery", script);
+        Assert.Contains("0x001A", script, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("'Policy'", script);
+        Assert.Contains("StartMenuExperienceHost", script, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Start-Sleep -Milliseconds 150", script);
+    }
+
+    [Fact]
+    public void BuildBatchRecoveryScript_HasLocaleIndependentExamGuard_NativeRegCleanup_AndShortRunCommands()
+    {
+        string userCmd = RecoveryState.BuildUserRunCommand();
+        string machineCmd = RecoveryState.BuildMachineRunOnceCommand();
+
+        Assert.True(userCmd.Length < 200, $"User Run command exceeded safe limit: {userCmd.Length}");
+        Assert.True(machineCmd.Length < 200, $"Machine RunOnce command exceeded safe limit: {machineCmd.Length}");
+        Assert.Contains("restore-kiosk.cmd", userCmd, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("restore-kiosk.cmd", machineCmd, StringComparison.OrdinalIgnoreCase);
+
+        var state = new RecoveryState
+        {
+            UserSid = "S-1-5-21-100-200-300-1001"
+        };
+        state.OriginalRegistryValues[@"HKCU\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\NoClose"] = null;
+        state.OriginalRegistryValues[@"HKLM\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\NoLogoff"] = 0;
+
+        string batch = state.BuildBatchRecoveryScript();
+
+        int tasklistIdx = batch.IndexOf("tasklist /FO CSV /NH", StringComparison.OrdinalIgnoreCase);
+        int findstrIdx = batch.IndexOf("findstr", StringComparison.OrdinalIgnoreCase);
+        int regDelIdx = batch.IndexOf("reg.exe delete", StringComparison.OrdinalIgnoreCase);
+        Assert.True(tasklistIdx >= 0 && findstrIdx > tasklistIdx && regDelIdx > findstrIdx,
+            "Locale-independent tasklist+findstr active exam guard must run BEFORE reg.exe delete.");
+
+        Assert.Contains("ExamBro.Exam.exe", batch, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("LouisVox ExamBro.exe", batch, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("NoClose", batch, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(@"HKEY_USERS\S-1-5-21-100-200-300-1001", batch, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("reg.exe add", batch, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("taskkill /F /IM StartMenuExperienceHost.exe", batch, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("LouisVoxExamBroRecovery", batch, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("!LouisVoxExamBroRecovery", batch, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("start \"\" /b", batch, StringComparison.OrdinalIgnoreCase);
+    }
 }

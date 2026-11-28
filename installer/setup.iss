@@ -139,6 +139,10 @@ begin
   if CurUninstallStep = usPostUninstall then
   begin
     Exec('schtasks.exe', '/Delete /TN "LouisVoxExamBro_EmergencyRecovery" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec('schtasks.exe', '/Delete /TN "LouisVoxExamBro_UserRecovery" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'LouisVoxExamBroRecovery');
+    RegDeleteValue(HKLM, 'Software\Microsoft\Windows\CurrentVersion\RunOnce', '!LouisVoxExamBroRecovery');
+    RegDeleteValue(HKLM, 'Software\Microsoft\Windows\CurrentVersion\RunOnce', 'LouisVoxExamBroRecovery');
     LocalAppExamBroDir := ExpandConstant('{localappdata}\ExamBro');
     if DirExists(LocalAppExamBroDir) then
     begin

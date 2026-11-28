@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace ExamBro.Core.Security;
@@ -39,6 +40,7 @@ public static class AtomicFileWriter
             }
 
             MoveWithRetry(tempPath, path);
+            TryFlushDirectoryMetadata(dir);
         }
         catch
         {
@@ -98,5 +100,68 @@ public static class AtomicFileWriter
 
         byte[] bytes = Encoding.UTF8.GetBytes(content);
         WriteAllBytesFlushed(path, bytes);
+    }
+
+    private const uint GenericWrite = 0x40000000;
+    private const uint FileShareAll = 0x00000007;
+    private const uint OpenExisting = 3;
+    private const uint FileFlagBackupSemantics = 0x02000000;
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode)]
+    private static extern IntPtr CreateFileW(
+        string lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        IntPtr lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FlushFileBuffers(IntPtr hFile);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    /// <summary>
+    /// Best-effort NTFS directory metadata flush so renames survive sudden power loss.
+    /// </summary>
+    private static void TryFlushDirectoryMetadata(string? directory)
+    {
+        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(directory))
+        {
+            return;
+        }
+
+        IntPtr handle = IntPtr.Zero;
+        try
+        {
+            handle = CreateFileW(
+                directory,
+                GenericWrite,
+                FileShareAll,
+                IntPtr.Zero,
+                OpenExisting,
+                FileFlagBackupSemantics,
+                IntPtr.Zero);
+
+            if (handle != IntPtr.Zero && handle != new IntPtr(-1))
+            {
+                FlushFileBuffers(handle);
+            }
+        }
+        catch
+        {
+            // Ignore ACL restrictions on protected directories such as ProgramData
+        }
+        finally
+        {
+            if (handle != IntPtr.Zero && handle != new IntPtr(-1))
+            {
+                try { CloseHandle(handle); } catch { }
+            }
+        }
     }
 }

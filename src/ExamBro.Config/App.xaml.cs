@@ -6,6 +6,7 @@ using ExamBro.Config.Views;
 using ExamBro.Core;
 using ExamBro.Core.Logging;
 using ExamBro.Core.Models;
+using ExamBro.Core.Recovery;
 using ExamBro.Core.Security;
 using Serilog;
 
@@ -34,6 +35,12 @@ public partial class App : Application
 
             Log.Logger = LoggerSetup.CreateLogger();
             Log.Information("Aplikasi ExamBro.Config dimulai");
+
+            if (!WindowsLockdownRecovery.IsExamProcessRunning() && WindowsLockdownRecovery.HasResidualLockdownState())
+            {
+                Log.Information("Residual kiosk lockdown detected during Config startup. Running automatic system recovery...");
+                WindowsLockdownRecovery.RestoreFromRecovery(Log.Logger);
+            }
 
             string configPath = Constants.ConfigFilePath;
             string? siblingExe = EmbeddedConfigHelper.FindSiblingExamExecutables(Constants.AppDirectory).FirstOrDefault();

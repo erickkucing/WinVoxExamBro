@@ -75,7 +75,12 @@ public class RecoveryState
         bool wroteAny = false;
         Exception? lastError = null;
 
-        foreach (string target in new[] { Constants.SystemRecoveryFilePath, Constants.RecoveryFilePath })
+        foreach (string target in new[]
+        {
+            Constants.SystemRecoveryFilePath,
+            Constants.UserRecoveryFilePath,
+            Constants.RecoveryFilePath
+        })
         {
             try
             {
@@ -105,7 +110,10 @@ public class RecoveryState
             return TryLoadSingle(path);
         }
 
-        return LoadLatest(Constants.SystemRecoveryFilePath, Constants.RecoveryFilePath);
+        return LoadLatest(
+            Constants.SystemRecoveryFilePath,
+            Constants.UserRecoveryFilePath,
+            Constants.RecoveryFilePath);
     }
 
     /// <summary>
@@ -156,6 +164,7 @@ public class RecoveryState
         }
 
         return File.Exists(Constants.SystemRecoveryFilePath) ||
+               File.Exists(Constants.UserRecoveryFilePath) ||
                File.Exists(Constants.RecoveryFilePath);
     }
 
@@ -171,8 +180,12 @@ public class RecoveryState
         }
 
         TryDeleteFile(Constants.SystemRecoveryFilePath);
+        TryDeleteFile(Constants.UserRecoveryFilePath);
         TryDeleteFile(Constants.RecoveryFilePath);
         TryDeleteFile(Constants.SystemRecoveryScriptPath);
+        TryDeleteFile(Constants.SystemRecoveryCmdPath);
+        TryDeleteFile(Constants.UserRecoveryScriptPath);
+        TryDeleteFile(Constants.UserRecoveryCmdPath);
     }
 
     private static void TryDeleteFile(string filePath)
@@ -184,9 +197,139 @@ public class RecoveryState
     }
 
     /// <summary>
+    /// Builds the concise command string for HKCU\...\Run and the per-user Scheduled Task.
+    /// Stays well under Windows 260-char Run/RunOnce limits regardless of username length.
+    /// </summary>
+    public static string BuildUserRunCommand(string? cmdPath = null)
+    {
+        if (string.IsNullOrWhiteSpace(cmdPath))
+        {
+            return @"cmd.exe /d /c ""%LOCALAPPDATA%\LouisVox ExamBro\recovery\restore-kiosk.cmd""";
+        }
+
+        return $"cmd.exe /d /c \"{cmdPath}\"";
+    }
+
+    /// <summary>
+    /// Builds the concise command string for HKLM\...\RunOnce (!LouisVoxExamBroRecovery).
+    /// Runs synchronously before the Windows Explorer shell starts.
+    /// </summary>
+    public static string BuildMachineRunOnceCommand(string? cmdPath = null)
+    {
+        string target = string.IsNullOrWhiteSpace(cmdPath) ? Constants.SystemRecoveryCmdPath : cmdPath;
+        return $"cmd.exe /d /c \"{target}\"";
+    }
+
+    /// <summary>
+    /// Generates a fast native CRLF Windows batch script (<c>restore-kiosk.cmd</c>) that cleans
+    /// kiosk registry policies (<c>NoClose</c>, <c>NoLogoff</c>, etc.) via <c>reg.exe</c> in
+    /// &lt;150ms, refreshes <c>StartMenuExperienceHost.exe</c>, cleans Run/RunOnce hooks, and
+    /// launches <c>restore-kiosk.ps1</c> detached so synchronous RunOnce never blocks logon.
+    /// </summary>
+    public string BuildBatchRecoveryScript(string? psScriptPath = null)
+    {
+        string safeUserSid = SanitizeSidOrToken(UserSid);
+        var sb = new StringBuilder();
+        void Line(string text = "") => sb.Append(text).Append("\r\n");
+
+        Line("@echo off");
+        Line("setlocal EnableExtensions");
+        Line("rem Abort immediately if an ExamBro browser process is currently active");
+        Line(@"tasklist /FO CSV /NH /FI ""IMAGENAME eq LouisVox ExamBro.exe"" 2>nul | findstr /I /C:""LouisVox ExamBro.exe"" >nul 2>&1");
+        Line("if not errorlevel 1 exit /b 0");
+        Line(@"tasklist /FO CSV /NH /FI ""IMAGENAME eq ExamBro.Exam.exe"" 2>nul | findstr /I /C:""ExamBro.Exam.exe"" >nul 2>&1");
+        Line("if not errorlevel 1 exit /b 0");
+        Line();
+
+        void EmitDeleteSet(string hivePrefix)
+        {
+            string sysKey = $@"{hivePrefix}\{Constants.SystemPolicySubKey}";
+            string expKey = $@"{hivePrefix}\{Constants.ExplorerPolicySubKey}";
+            string gpKey = $@"{hivePrefix}\{Constants.GroupPolicyExplorerSubKey}";
+            foreach (string v in new[] { "DisableTaskMgr", "DisableLockWorkstation", "DisableChangePassword", "HideFastUserSwitching", "NoDispCPL" })
+            {
+                Line($"reg.exe delete \"{sysKey}\" /v \"{v}\" /f >nul 2>&1");
+            }
+            foreach (string v in new[] { "NoLogoff", "NoClose", "DisableNotificationCenter", "DisableNotificationCenterIcon", "HideNotificationCenterIcon", "DisableControlCenter", "HideControlCenter", "DisableQuickSettings", "NoControlCenter", "NoWindowsInkWorkspace", "NoWinKeys" })
+            {
+                Line($"reg.exe delete \"{expKey}\" /v \"{v}\" /f >nul 2>&1");
+            }
+            foreach (string v in new[] { "DisableNotificationCenter", "DisableNotificationCenterIcon", "HideNotificationCenterIcon", "DisableControlCenter", "HideControlCenter", "DisableQuickSettings", "NoControlCenter", "NoWinKeys" })
+            {
+                Line($"reg.exe delete \"{gpKey}\" /v \"{v}\" /f >nul 2>&1");
+            }
+            Line($"reg.exe delete \"{hivePrefix}\\Control Panel\\Desktop\" /v \"LowLevelHooksTimeout\" /f >nul 2>&1");
+        }
+
+        EmitDeleteSet("HKLM");
+        EmitDeleteSet("HKCU");
+        if (!string.IsNullOrEmpty(safeUserSid))
+        {
+            EmitDeleteSet($@"HKEY_USERS\{safeUserSid}");
+        }
+        Line(@"reg.exe delete ""HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\DisplaySwitch.exe"" /f >nul 2>&1");
+
+        if (OriginalRegistryValues.Count > 0)
+        {
+            foreach (var kvp in OriginalRegistryValues)
+            {
+                if (!kvp.Value.HasValue) continue;
+                string fullPath = kvp.Key;
+                bool isHklm = fullPath.StartsWith(@"HKLM\", StringComparison.OrdinalIgnoreCase);
+                string pathWithoutRoot = (isHklm || fullPath.StartsWith(@"HKCU\", StringComparison.OrdinalIgnoreCase))
+                    ? fullPath[5..]
+                    : fullPath;
+
+                int lastSlash = pathWithoutRoot.LastIndexOf('\\');
+                if (lastSlash <= 0) continue;
+
+                string subKey = SanitizeBatchArg(pathWithoutRoot[..lastSlash]);
+                string valName = SanitizeBatchArg(pathWithoutRoot[(lastSlash + 1)..]);
+                if (string.IsNullOrEmpty(subKey) || string.IsNullOrEmpty(valName)) continue;
+
+                string root = isHklm ? "HKLM" : "HKCU";
+                Line($"reg.exe add \"{root}\\{subKey}\" /v \"{valName}\" /t REG_DWORD /d {kvp.Value.Value} /f >nul 2>&1");
+                if (!isHklm && !string.IsNullOrEmpty(safeUserSid))
+                {
+                    Line($"reg.exe add \"HKEY_USERS\\{safeUserSid}\\{subKey}\" /v \"{valName}\" /t REG_DWORD /d {kvp.Value.Value} /f >nul 2>&1");
+                }
+            }
+        }
+
+        Line($@"reg.exe delete ""HKCU\{Constants.RunSubKey}"" /v ""{Constants.UserRunValueName}"" /f >nul 2>&1");
+        if (!string.IsNullOrEmpty(safeUserSid))
+        {
+            Line($@"reg.exe delete ""HKEY_USERS\{safeUserSid}\{Constants.RunSubKey}"" /v ""{Constants.UserRunValueName}"" /f >nul 2>&1");
+        }
+        Line($@"reg.exe delete ""HKLM\{Constants.RunOnceSubKey}"" /v ""{Constants.MachineRunOnceValueName}"" /f >nul 2>&1");
+        Line($@"reg.exe delete ""HKLM\{Constants.RunOnceSubKey}"" /v ""{Constants.MachineRunOnceAltValueName}"" /f >nul 2>&1");
+        Line("taskkill /F /IM StartMenuExperienceHost.exe >nul 2>&1");
+
+        string safePsArg = SanitizeBatchArg(psScriptPath ?? string.Empty);
+        if (!string.IsNullOrEmpty(safePsArg))
+        {
+            Line($"if exist \"{safePsArg}\" (");
+            Line($"  start \"\" /b powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{safePsArg}\" >nul 2>&1 <nul");
+            Line(") else if exist \"%~dp0restore-kiosk.ps1\" (");
+            Line("  start \"\" /b powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%~dp0restore-kiosk.ps1\" >nul 2>&1 <nul");
+            Line(")");
+        }
+        else
+        {
+            Line("if exist \"%~dp0restore-kiosk.ps1\" (");
+            Line("  start \"\" /b powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%~dp0restore-kiosk.ps1\" >nul 2>&1 <nul");
+            Line(")");
+        }
+        Line("exit /b 0");
+
+        return sb.ToString();
+    }
+
+    /// <summary>
     /// Generates a self-contained PowerShell recovery script that restores all HKLM/HKCU registry
     /// policies, mounts NTUSER.DAT if executed at boot before user logon, removes IFEO DisplaySwitch
-    /// hooks, resets WMI WEKF (Ctrl+Alt+Del) filter rules, and unregisters the recovery scheduled task.
+    /// hooks, resets WMI WEKF (Ctrl+Alt+Del) filter rules, broadcasts WM_SETTINGCHANGE ('Policy'),
+    /// refreshes StartMenuExperienceHost, and unregisters recovery Run hooks & Scheduled Tasks.
     /// Does not depend on the ExamBro executable being present (works even if USB drive was removed).
     /// </summary>
     public string BuildPowerShellRecoveryScript(
@@ -195,8 +338,14 @@ public class RecoveryState
         string? taskName = null)
     {
         string sysJsonPath = EscapePsSingleQuoted(recoveryJsonPath ?? Constants.SystemRecoveryFilePath);
+        string userFolderJsonPath = EscapePsSingleQuoted(Constants.UserRecoveryFilePath);
         string usrJsonPath = EscapePsSingleQuoted(localRecoveryJsonPath ?? Constants.RecoveryFilePath);
+        string sysCmdPath = EscapePsSingleQuoted(Constants.SystemRecoveryCmdPath);
+        string userCmdPath = EscapePsSingleQuoted(Constants.UserRecoveryCmdPath);
+        string sysPsPath = EscapePsSingleQuoted(Constants.SystemRecoveryScriptPath);
+        string userPsPath = EscapePsSingleQuoted(Constants.UserRecoveryScriptPath);
         string schedTaskName = EscapePsSingleQuoted(taskName ?? Constants.RecoveryScheduledTaskName);
+        string userTaskName = EscapePsSingleQuoted(Constants.UserRecoveryScheduledTaskName);
         string userSid = EscapePsSingleQuoted(UserSid ?? string.Empty);
         string userHivePath = EscapePsSingleQuoted(UserHivePath ?? string.Empty);
         string wekfAdminOrig = EscapePsSingleQuoted(OriginalWekfDisableForAdminValue ?? "true");
@@ -211,8 +360,14 @@ public class RecoveryState
         sb.AppendLine("if ($activeExam) { exit 0 }");
         sb.AppendLine();
         sb.AppendLine($"$SysRecoveryJson = '{sysJsonPath}'");
+        sb.AppendLine($"$UserFolderRecoveryJson = '{userFolderJsonPath}'");
         sb.AppendLine($"$UsrRecoveryJson = '{usrJsonPath}'");
+        sb.AppendLine($"$SysRecoveryCmd = '{sysCmdPath}'");
+        sb.AppendLine($"$UserRecoveryCmd = '{userCmdPath}'");
+        sb.AppendLine($"$SysRecoveryPs = '{sysPsPath}'");
+        sb.AppendLine($"$UserRecoveryPs = '{userPsPath}'");
         sb.AppendLine($"$TaskName = '{schedTaskName}'");
+        sb.AppendLine($"$UserTaskName = '{userTaskName}'");
         sb.AppendLine($"$TargetUserSid = '{userSid}'");
         sb.AppendLine($"$TargetUserHivePath = '{userHivePath}'");
         sb.AppendLine();
@@ -242,31 +397,40 @@ public class RecoveryState
         sb.AppendLine("        Restore-PolicyKey $HiveRoot $gpExpPol $name $null");
         sb.AppendLine("    }");
         sb.AppendLine("    Restore-PolicyKey $HiveRoot 'Control Panel\\Desktop' 'LowLevelHooksTimeout' $null");
+        sb.AppendLine($"    Restore-PolicyKey $HiveRoot '{Constants.RunSubKey}' '{Constants.UserRunValueName}' $null");
         sb.AppendLine("}");
         sb.AppendLine();
         sb.AppendLine("# 1. Clean all known lockdown policies in HKLM and HKCU first (fail-safe baseline)");
         sb.AppendLine("Clear-KnownLockdownPolicies 'Registry::HKEY_LOCAL_MACHINE'");
+        sb.AppendLine($"Restore-PolicyKey 'Registry::HKEY_LOCAL_MACHINE' '{Constants.RunOnceSubKey}' '{Constants.MachineRunOnceValueName}' $null");
+        sb.AppendLine($"Restore-PolicyKey 'Registry::HKEY_LOCAL_MACHINE' '{Constants.RunOnceSubKey}' '{Constants.MachineRunOnceAltValueName}' $null");
         sb.AppendLine("Clear-KnownLockdownPolicies 'Registry::HKEY_CURRENT_USER'");
         sb.AppendLine();
-        sb.AppendLine("# 2. Clean all loaded user SID hives under HKEY_USERS");
+        sb.AppendLine("# 2 & 3. Clean loaded user SID hives under HKEY_USERS, retrying briefly if ProfSvc is mounting NTUSER.DAT");
         sb.AppendLine("$userHiveCleaned = $false");
-        sb.AppendLine("Get-ChildItem 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | ForEach-Object {");
-        sb.AppendLine("    $sidName = $_.PSChildName");
-        sb.AppendLine("    if ($sidName -like 'S-1-5-21-*' -and $sidName -notlike '*_Classes') {");
-        sb.AppendLine("        Clear-KnownLockdownPolicies \"Registry::HKEY_USERS\\$sidName\"");
-        sb.AppendLine("        if ($sidName -eq $TargetUserSid) { $userHiveCleaned = $true }");
-        sb.AppendLine("    }");
-        sb.AppendLine("}");
-        sb.AppendLine();
-        sb.AppendLine("# 3. If running at Boot before user logon, temporarily mount NTUSER.DAT to clean user policies");
         sb.AppendLine("$mountedTempHive = $false");
-        sb.AppendLine("if (-not $userHiveCleaned -and -not [string]::IsNullOrWhiteSpace($TargetUserHivePath) -and (Test-Path $TargetUserHivePath)) {");
-        sb.AppendLine("    & reg.exe load 'HKU\\ExamBroRecoveryHive' \"$TargetUserHivePath\" 2>&1 | Out-Null");
-        sb.AppendLine("    if (Test-Path 'Registry::HKEY_USERS\\ExamBroRecoveryHive') {");
-        sb.AppendLine("        $mountedTempHive = $true");
-        sb.AppendLine("        Clear-KnownLockdownPolicies 'Registry::HKEY_USERS\\ExamBroRecoveryHive'");
+        sb.AppendLine("for ($hiveAttempt = 0; $hiveAttempt -lt 3; $hiveAttempt++) {");
+        sb.AppendLine("    Get-ChildItem 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | ForEach-Object {");
+        sb.AppendLine("        $sidName = $_.PSChildName");
+        sb.AppendLine("        if ($sidName -like 'S-1-5-21-*' -and $sidName -notlike '*_Classes') {");
+        sb.AppendLine("            Clear-KnownLockdownPolicies \"Registry::HKEY_USERS\\$sidName\"");
+        sb.AppendLine("            if ($sidName -eq $TargetUserSid) { $userHiveCleaned = $true }");
+        sb.AppendLine("        }");
+        sb.AppendLine("    }");
+        sb.AppendLine("    if (-not $userHiveCleaned -and -not [string]::IsNullOrWhiteSpace($TargetUserSid) -and (Test-Path \"Registry::HKEY_USERS\\$TargetUserSid\")) {");
+        sb.AppendLine("        Clear-KnownLockdownPolicies \"Registry::HKEY_USERS\\$TargetUserSid\"");
         sb.AppendLine("        $userHiveCleaned = $true");
         sb.AppendLine("    }");
+        sb.AppendLine("    if (-not $userHiveCleaned -and -not [string]::IsNullOrWhiteSpace($TargetUserHivePath) -and (Test-Path $TargetUserHivePath)) {");
+        sb.AppendLine("        & reg.exe load 'HKU\\ExamBroRecoveryHive' \"$TargetUserHivePath\" 2>&1 | Out-Null");
+        sb.AppendLine("        if (Test-Path 'Registry::HKEY_USERS\\ExamBroRecoveryHive') {");
+        sb.AppendLine("            $mountedTempHive = $true");
+        sb.AppendLine("            Clear-KnownLockdownPolicies 'Registry::HKEY_USERS\\ExamBroRecoveryHive'");
+        sb.AppendLine("            $userHiveCleaned = $true");
+        sb.AppendLine("        }");
+        sb.AppendLine("    }");
+        sb.AppendLine("    if ($userHiveCleaned -or [string]::IsNullOrWhiteSpace($TargetUserSid)) { break }");
+        sb.AppendLine("    Start-Sleep -Milliseconds 150");
         sb.AppendLine("}");
         sb.AppendLine();
 
@@ -327,13 +491,42 @@ public class RecoveryState
         sb.AppendLine("    Invoke-CimMethod -Namespace $wekfNs -ClassName 'WEKF_PredefinedKey' -MethodName 'Disable' -Arguments @{ Id = 'Ctrl+Alt+Del' } -ErrorAction SilentlyContinue | Out-Null");
         sb.AppendLine("} catch { }");
         sb.AppendLine();
-        sb.AppendLine("# 8. Delete recovery state files and self-delete Scheduled Task once user hive is also clean");
+        sb.AppendLine("# 7b. Broadcast WM_SETTINGCHANGE ('Policy'), show taskbar, and refresh StartMenuExperienceHost");
+        sb.AppendLine("try {");
+        sb.AppendLine("    Add-Type -TypeDefinition @\"");
+        sb.AppendLine("using System;");
+        sb.AppendLine("using System.Runtime.InteropServices;");
+        sb.AppendLine("public static class ExamBroShellNotify {");
+        sb.AppendLine("    [DllImport(\"user32.dll\", SetLastError = true, CharSet = CharSet.Unicode)]");
+        sb.AppendLine("    public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);");
+        sb.AppendLine("    [DllImport(\"user32.dll\", CharSet = CharSet.Unicode)]");
+        sb.AppendLine("    public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);");
+        sb.AppendLine("    [DllImport(\"user32.dll\")]");
+        sb.AppendLine("    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);");
+        sb.AppendLine("}");
+        sb.AppendLine("\"@ -ErrorAction SilentlyContinue");
+        sb.AppendLine("    $msgRes = [IntPtr]::Zero");
+        sb.AppendLine("    [ExamBroShellNotify]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [IntPtr]0, 'Policy', 2, 1000, [ref]$msgRes) | Out-Null");
+        sb.AppendLine("    [ExamBroShellNotify]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [IntPtr]1, 'Policy', 2, 1000, [ref]$msgRes) | Out-Null");
+        sb.AppendLine("    $tray = [ExamBroShellNotify]::FindWindow('Shell_TrayWnd', $null)");
+        sb.AppendLine("    if ($tray -ne [IntPtr]::Zero) { [ExamBroShellNotify]::ShowWindow($tray, 5) | Out-Null }");
+        sb.AppendLine("} catch { }");
+        sb.AppendLine("Stop-Process -Name 'StartMenuExperienceHost' -Force -ErrorAction SilentlyContinue");
+        sb.AppendLine();
+        sb.AppendLine("# 8. Delete recovery state files and self-delete Scheduled Tasks once user hive is also clean");
         sb.AppendLine("if ($userHiveCleaned -or [string]::IsNullOrWhiteSpace($TargetUserSid)) {");
-        sb.AppendLine("    if (Test-Path $SysRecoveryJson) { Remove-Item -Path $SysRecoveryJson -Force -ErrorAction SilentlyContinue }");
-        sb.AppendLine("    if (Test-Path $UsrRecoveryJson) { Remove-Item -Path $UsrRecoveryJson -Force -ErrorAction SilentlyContinue }");
+        sb.AppendLine("    foreach ($f in @($SysRecoveryJson, $UserFolderRecoveryJson, $UsrRecoveryJson, $SysRecoveryCmd, $UserRecoveryCmd)) {");
+        sb.AppendLine("        if (-not [string]::IsNullOrWhiteSpace($f) -and (Test-Path $f)) { Remove-Item -Path $f -Force -ErrorAction SilentlyContinue }");
+        sb.AppendLine("    }");
         sb.AppendLine("    & schtasks.exe /Delete /TN $TaskName /F 2>&1 | Out-Null");
-        sb.AppendLine("    if (-not [string]::IsNullOrWhiteSpace($PSCommandPath) -and (Test-Path $PSCommandPath)) {");
-        sb.AppendLine("        Remove-Item -Path $PSCommandPath -Force -ErrorAction SilentlyContinue");
+        sb.AppendLine("    & schtasks.exe /Delete /TN $UserTaskName /F 2>&1 | Out-Null");
+        sb.AppendLine("    if (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {");
+        sb.AppendLine("        $siblingCmd = [System.IO.Path]::ChangeExtension($PSCommandPath, '.cmd')");
+        sb.AppendLine("        if (Test-Path $siblingCmd) { Remove-Item -Path $siblingCmd -Force -ErrorAction SilentlyContinue }");
+        sb.AppendLine("        if (Test-Path $PSCommandPath) { Remove-Item -Path $PSCommandPath -Force -ErrorAction SilentlyContinue }");
+        sb.AppendLine("    }");
+        sb.AppendLine("    foreach ($f in @($SysRecoveryPs, $UserRecoveryPs)) {");
+        sb.AppendLine("        if (-not [string]::IsNullOrWhiteSpace($f) -and (Test-Path $f)) { Remove-Item -Path $f -Force -ErrorAction SilentlyContinue }");
         sb.AppendLine("    }");
         sb.AppendLine("}");
 
@@ -341,14 +534,20 @@ public class RecoveryState
     }
 
     /// <summary>
-    /// Generates a Windows Task Scheduler 1.2 XML definition that runs the self-contained
-    /// recovery PowerShell script both at system boot (<c>BootTrigger</c>) and at user logon
-    /// (<c>LogonTrigger</c>) under the SYSTEM account (<c>S-1-5-18</c>) with highest privileges.
+    /// Generates a Windows Task Scheduler 1.2 XML definition that runs both the fast native batch
+    /// script (<c>restore-kiosk.cmd</c>) and PowerShell remediation (<c>restore-kiosk.ps1</c>) at
+    /// system boot (<c>BootTrigger</c>) and user logon (<c>LogonTrigger</c>) under SYSTEM (<c>S-1-5-18</c>).
+    /// Uses <c>Queue</c> policy so an active BootTrigger task never discards a subsequent LogonTrigger.
     /// </summary>
-    public static string BuildScheduledTaskXml(string scriptPath)
+    public static string BuildScheduledTaskXml(string scriptPath, string? cmdScriptPath = null)
     {
         string escapedScriptPath = SecurityElement.Escape(scriptPath) ?? scriptPath;
-        string arguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File &quot;{escapedScriptPath}&quot;";
+        string resolvedCmdPath = !string.IsNullOrWhiteSpace(cmdScriptPath)
+            ? cmdScriptPath
+            : Path.ChangeExtension(scriptPath, ".cmd");
+        string escapedCmdPath = SecurityElement.Escape(resolvedCmdPath) ?? resolvedCmdPath;
+        string cmdArguments = $"/d /c &quot;{escapedCmdPath}&quot;";
+        string psArguments = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File &quot;{escapedScriptPath}&quot;";
 
         return $@"<?xml version=""1.0"" encoding=""UTF-16""?>
 <Task version=""1.2"" xmlns=""http://schemas.microsoft.com/windows/2004/02/mit/task"">
@@ -370,7 +569,7 @@ public class RecoveryState
     </Principal>
   </Principals>
   <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <MultipleInstancesPolicy>Queue</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <AllowHardTerminate>true</AllowHardTerminate>
@@ -390,8 +589,12 @@ public class RecoveryState
   </Settings>
   <Actions Context=""Author"">
     <Exec>
+      <Command>cmd.exe</Command>
+      <Arguments>{cmdArguments}</Arguments>
+    </Exec>
+    <Exec>
       <Command>powershell.exe</Command>
-      <Arguments>{arguments}</Arguments>
+      <Arguments>{psArguments}</Arguments>
     </Exec>
   </Actions>
 </Task>";
@@ -400,5 +603,34 @@ public class RecoveryState
     private static string EscapePsSingleQuoted(string input)
     {
         return input.Replace("'", "''");
+    }
+
+    private static string SanitizeSidOrToken(string? input)
+    {
+        if (string.IsNullOrWhiteSpace(input)) return string.Empty;
+        var sb = new StringBuilder(input.Length);
+        foreach (char c in input)
+        {
+            if (char.IsLetterOrDigit(c) || c == '-')
+            {
+                sb.Append(c);
+            }
+        }
+        return sb.ToString();
+    }
+
+    private static string SanitizeBatchArg(string input)
+    {
+        if (string.IsNullOrWhiteSpace(input)) return string.Empty;
+        var sb = new StringBuilder(input.Length);
+        foreach (char c in input)
+        {
+            if (c is '"' or '&' or '|' or '<' or '>' or '^' or '%' or '!' or '\r' or '\n')
+            {
+                continue;
+            }
+            sb.Append(c);
+        }
+        return sb.ToString();
     }
 }

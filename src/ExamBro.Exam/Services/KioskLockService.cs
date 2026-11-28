@@ -220,7 +220,7 @@ public class KioskLockService : IDisposable
             try
             {
                 // 1. Restore taskbars
-                ShowTaskbar();
+                WindowsLockdownRecovery.ShowTaskbar();
 
                 // 2. Restore original registry policies
                 RestoreRegistryPolicies();
@@ -235,9 +235,10 @@ public class KioskLockService : IDisposable
                     _recovery.ExplorerWasKilled = false;
                 }
 
-                // 5. Remove boot recovery scheduled task and delete recovery state files
-                UnregisterEmergencyRecoveryTask();
+                // 5. Remove Run/RunOnce hooks, boot/logon recovery tasks, state files, and refresh shell policies
+                WindowsLockdownRecovery.UnregisterRecoveryHooksAndTasks();
                 RecoveryState.ClearRecoveryFile();
+                WindowsLockdownRecovery.BroadcastPolicyAndRefreshShell(restartStartMenuHost: true);
                 _engaged = false;
 
                 Log.Information("Kiosk lockdown successfully disengaged");
@@ -253,7 +254,7 @@ public class KioskLockService : IDisposable
     {
         try
         {
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            if (OperatingSystem.IsWindows())
             {
                 using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
                 _recovery.UserSid = identity.User?.Value;
@@ -276,15 +277,15 @@ public class KioskLockService : IDisposable
     {
         foreach (bool useHklm in new[] { false, true })
         {
-            foreach (string name in SystemPolicyValueNames)
+            foreach (string name in WindowsLockdownRecovery.SystemPolicyValueNames)
             {
                 CaptureSingleOriginalValue(Constants.SystemPolicySubKey, name, useHklm);
             }
-            foreach (string name in ExplorerPolicyValueNames)
+            foreach (string name in WindowsLockdownRecovery.ExplorerPolicyValueNames)
             {
                 CaptureSingleOriginalValue(Constants.ExplorerPolicySubKey, name, useHklm);
             }
-            foreach (string name in GroupPolicyExplorerValueNames)
+            foreach (string name in WindowsLockdownRecovery.GroupPolicyExplorerValueNames)
             {
                 CaptureSingleOriginalValue(Constants.GroupPolicyExplorerSubKey, name, useHklm);
             }
@@ -313,63 +314,106 @@ public class KioskLockService : IDisposable
             Log.Warning(ex, "Failed to save recovery state JSON");
         }
 
+        string psContent = _recovery.BuildPowerShellRecoveryScript();
+
+        // Always write user-scoped recovery scripts under LocalAppData first (works for Standard Users)
         try
         {
-            string scriptContent = _recovery.BuildPowerShellRecoveryScript();
-            AtomicFileWriter.WriteAllTextFlushed(Constants.SystemRecoveryScriptPath, scriptContent);
+            AtomicFileWriter.WriteAllTextFlushed(Constants.UserRecoveryScriptPath, psContent);
+            string userBatch = _recovery.BuildBatchRecoveryScript(Constants.UserRecoveryScriptPath);
+            AtomicFileWriter.WriteAllTextFlushed(Constants.UserRecoveryCmdPath, userBatch);
         }
         catch (Exception ex)
         {
-            Log.Warning(ex, "Failed to write self-contained PowerShell recovery script to {Path}", Constants.SystemRecoveryScriptPath);
+            Log.Warning(ex, "Failed to write user recovery scripts to {Dir}", Constants.UserRecoveryDirectory);
+        }
+
+        // Write machine-wide recovery scripts under ProgramData (accessible by SYSTEM BootTrigger and HKLM RunOnce)
+        try
+        {
+            AtomicFileWriter.WriteAllTextFlushed(Constants.SystemRecoveryScriptPath, psContent);
+            string sysBatch = _recovery.BuildBatchRecoveryScript(Constants.SystemRecoveryScriptPath);
+            AtomicFileWriter.WriteAllTextFlushed(Constants.SystemRecoveryCmdPath, sysBatch);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to write self-contained recovery scripts to {Dir}", Constants.SystemRecoveryDirectory);
         }
 
         if (registerTask)
         {
+            RegisterPreShellRunHooks();
             RegisterEmergencyRecoveryTask();
+        }
+    }
+
+    private static void RegisterPreShellRunHooks()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        if (File.Exists(Constants.UserRecoveryCmdPath))
+        {
+            bool userHookOk = WindowsLockdownRecovery.TrySetStringValue(
+                Constants.RunSubKey,
+                Constants.UserRunValueName,
+                RecoveryState.BuildUserRunCommand(),
+                useHklm: false,
+                flushKey: true);
+            Log.Information("Registered HKCU\\...\\Run recovery hook: {Success}", userHookOk);
+        }
+
+        if (File.Exists(Constants.SystemRecoveryCmdPath))
+        {
+            bool machineHookOk = WindowsLockdownRecovery.TrySetStringValue(
+                Constants.RunOnceSubKey,
+                Constants.MachineRunOnceValueName,
+                RecoveryState.BuildMachineRunOnceCommand(),
+                useHklm: true,
+                flushKey: true);
+            if (machineHookOk)
+            {
+                Log.Information("Registered pre-Explorer HKLM\\...\\RunOnce recovery hook");
+            }
         }
     }
 
     private static void RegisterEmergencyRecoveryTask()
     {
-        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        if (!OperatingSystem.IsWindows())
             return;
 
+        bool systemTaskRegistered = false;
         string tempXmlPath = Path.Combine(Path.GetTempPath(), $"exambro_task_{Guid.NewGuid():N}.xml");
         try
         {
-            string xmlContent = RecoveryState.BuildScheduledTaskXml(Constants.SystemRecoveryScriptPath);
+            string xmlContent = RecoveryState.BuildScheduledTaskXml(
+                Constants.SystemRecoveryScriptPath,
+                Constants.SystemRecoveryCmdPath);
             File.WriteAllText(tempXmlPath, xmlContent, Encoding.Unicode);
 
-            using var proc = Process.Start(new ProcessStartInfo
+            if (WindowsLockdownRecovery.TryRunSchtasks(
+                $"/Create /TN \"{Constants.RecoveryScheduledTaskName}\" /XML \"{tempXmlPath}\" /F",
+                15_000,
+                out _,
+                out _))
             {
-                FileName = "schtasks.exe",
-                Arguments = $"/Create /TN \"{Constants.RecoveryScheduledTaskName}\" /XML \"{tempXmlPath}\" /F",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            });
-
-            if (proc != null)
+                Log.Information("Registered boot/logon recovery Scheduled Task: {TaskName}", Constants.RecoveryScheduledTaskName);
+                systemTaskRegistered = true;
+            }
+            else if (File.Exists(Constants.SystemRecoveryCmdPath))
             {
-                proc.WaitForExit(4000);
-                if (proc.ExitCode == 0)
+                string fallbackCmd = RecoveryState.BuildMachineRunOnceCommand().Replace("\"", "\\\"");
+                if (WindowsLockdownRecovery.TryRunSchtasks(
+                    $"/Create /TN \"{Constants.RecoveryScheduledTaskName}\" /TR \"{fallbackCmd}\" /SC ONSTART /RU SYSTEM /RL HIGHEST /F",
+                    10_000,
+                    out _,
+                    out _))
                 {
-                    Log.Information("Registered boot/logon recovery Scheduled Task: {TaskName}", Constants.RecoveryScheduledTaskName);
-                    return;
+                    Log.Information("Registered fallback ONSTART recovery Scheduled Task: {TaskName}", Constants.RecoveryScheduledTaskName);
+                    systemTaskRegistered = true;
                 }
             }
-
-            // Fallback registration using command-line triggers if XML import was rejected
-            string psArgs = $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \\\"{Constants.SystemRecoveryScriptPath}\\\"";
-            using var fallbackProc = Process.Start(new ProcessStartInfo
-            {
-                FileName = "schtasks.exe",
-                Arguments = $"/Create /TN \"{Constants.RecoveryScheduledTaskName}\" /TR \"powershell.exe {psArgs}\" /SC ONSTART /RU SYSTEM /RL HIGHEST /F",
-                UseShellExecute = false,
-                CreateNoWindow = true
-            });
-            fallbackProc?.WaitForExit(3000);
         }
         catch (Exception ex)
         {
@@ -384,29 +428,19 @@ public class KioskLockService : IDisposable
             }
             catch { }
         }
-    }
 
-    private static void UnregisterEmergencyRecoveryTask()
-    {
-        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            return;
-
-        try
+        if (File.Exists(Constants.UserRecoveryCmdPath))
         {
-            using var proc = Process.Start(new ProcessStartInfo
+            string userCmdEscaped = RecoveryState.BuildUserRunCommand().Replace("\"", "\\\"");
+            bool userTaskOk = WindowsLockdownRecovery.TryRunSchtasks(
+                $"/Create /TN \"{Constants.UserRecoveryScheduledTaskName}\" /TR \"{userCmdEscaped}\" /SC ONLOGON /F",
+                10_000,
+                out _,
+                out _);
+            if (!systemTaskRegistered || userTaskOk)
             {
-                FileName = "schtasks.exe",
-                Arguments = $"/Delete /TN \"{Constants.RecoveryScheduledTaskName}\" /F",
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            });
-            proc?.WaitForExit(3000);
-        }
-        catch (Exception ex)
-        {
-            Log.Debug(ex, "Failed to unregister emergency recovery Scheduled Task");
+                Log.Information("Per-user ONLOGON recovery Scheduled Task ({TaskName}) registered: {Success}", Constants.UserRecoveryScheduledTaskName, userTaskOk);
+            }
         }
     }
 
@@ -435,65 +469,7 @@ public class KioskLockService : IDisposable
         }
     }
 
-    private static void ShowTaskbar()
-    {
-        try
-        {
-            IntPtr primaryTray = FindWindow("Shell_TrayWnd", null);
-            if (primaryTray != IntPtr.Zero)
-            {
-                ShowWindow(primaryTray, SW_SHOW);
-            }
-
-            IntPtr secondaryTray = FindWindow("Shell_SecondaryTrayWnd", null);
-            if (secondaryTray != IntPtr.Zero)
-            {
-                ShowWindow(secondaryTray, SW_SHOW);
-            }
-        }
-        catch (Exception ex)
-        {
-            Log.Warning(ex, "Failed to restore taskbar");
-        }
-    }
-
     // Registry Policy Helpers
-
-    private static readonly string[] SystemPolicyValueNames =
-    {
-        "DisableTaskMgr",
-        "DisableLockWorkstation",
-        "DisableChangePassword",
-        "HideFastUserSwitching",
-        "NoDispCPL"
-    };
-
-    private static readonly string[] ExplorerPolicyValueNames =
-    {
-        "NoLogoff",
-        "NoClose",
-        "DisableNotificationCenter",
-        "DisableNotificationCenterIcon",
-        "HideNotificationCenterIcon",
-        "DisableControlCenter",
-        "HideControlCenter",
-        "DisableQuickSettings",
-        "NoControlCenter",
-        "NoWindowsInkWorkspace",
-        "NoWinKeys"
-    };
-
-    private static readonly string[] GroupPolicyExplorerValueNames =
-    {
-        "DisableNotificationCenter",
-        "DisableNotificationCenterIcon",
-        "HideNotificationCenterIcon",
-        "DisableControlCenter",
-        "HideControlCenter",
-        "DisableQuickSettings",
-        "NoControlCenter",
-        "NoWinKeys"
-    };
 
     private void ApplyRegistryPolicies()
     {
@@ -609,76 +585,31 @@ public class KioskLockService : IDisposable
         _recovery.OriginalRegistryValues.Clear();
     }
 
-    public static int? GetRegistryValue(string subKey, string valueName, bool useHklm = false)
-    {
-        try
-        {
-            var baseKey = useHklm ? Registry.LocalMachine : Registry.CurrentUser;
-            using var key = baseKey.OpenSubKey(subKey);
-            object? val = key?.GetValue(valueName);
-            if (val is int intVal) return intVal;
-            if (val is not null && int.TryParse(val.ToString(), out int parsed)) return parsed;
-        }
-        catch (Exception ex)
-        {
-            Log.Debug(ex, "Registry read error for {Root}\\{SubKey}\\{ValueName}", useHklm ? "HKLM" : "HKCU", subKey, valueName);
-        }
-        return null;
-    }
+    public static int? GetRegistryValue(string subKey, string valueName, bool useHklm = false) =>
+        OperatingSystem.IsWindows() ? WindowsLockdownRecovery.GetRegistryValue(subKey, valueName, useHklm) : null;
 
     public static void SetRegistryValue(string subKey, string valueName, int value, bool useHklm = false)
     {
-        try
-        {
-            var baseKey = useHklm ? Registry.LocalMachine : Registry.CurrentUser;
-            using var key = baseKey.CreateSubKey(subKey);
-            key?.SetValue(valueName, value, RegistryValueKind.DWord);
-        }
-        catch (Exception ex)
-        {
-            Log.Warning(ex, "Registry write error for {Root}\\{SubKey}\\{ValueName}", useHklm ? "HKLM" : "HKCU", subKey, valueName);
-        }
+        if (OperatingSystem.IsWindows())
+            WindowsLockdownRecovery.SetRegistryValue(subKey, valueName, value, useHklm);
     }
 
     public static void DeleteRegistryValue(string subKey, string valueName, bool useHklm = false)
     {
-        try
-        {
-            var baseKey = useHklm ? Registry.LocalMachine : Registry.CurrentUser;
-            using var key = baseKey.OpenSubKey(subKey, true);
-            key?.DeleteValue(valueName, false);
-        }
-        catch (Exception ex)
-        {
-            Log.Debug(ex, "Registry delete error for {Root}\\{SubKey}\\{ValueName}", useHklm ? "HKLM" : "HKCU", subKey, valueName);
-        }
+        if (OperatingSystem.IsWindows())
+            WindowsLockdownRecovery.DeleteRegistryValue(subKey, valueName, useHklm);
     }
 
     public static void SetRegistryStringValue(string subKey, string valueName, string value, bool useHklm = false)
     {
-        try
-        {
-            var baseKey = useHklm ? Registry.LocalMachine : Registry.CurrentUser;
-            using var key = baseKey.CreateSubKey(subKey);
-            key?.SetValue(valueName, value, RegistryValueKind.String);
-        }
-        catch (Exception ex)
-        {
-            Log.Warning(ex, "Registry string write error for {Root}\\{SubKey}\\{ValueName}", useHklm ? "HKLM" : "HKCU", subKey, valueName);
-        }
+        if (OperatingSystem.IsWindows())
+            WindowsLockdownRecovery.TrySetStringValue(subKey, valueName, value, useHklm);
     }
 
     public static void DeleteRegistrySubKeyTree(string subKey, bool useHklm = false)
     {
-        try
-        {
-            var baseKey = useHklm ? Registry.LocalMachine : Registry.CurrentUser;
-            baseKey.DeleteSubKeyTree(subKey, false);
-        }
-        catch (Exception ex)
-        {
-            Log.Debug(ex, "Registry delete subkey tree error for {Root}\\{SubKey}", useHklm ? "HKLM" : "HKCU", subKey);
-        }
+        if (OperatingSystem.IsWindows())
+            WindowsLockdownRecovery.DeleteRegistrySubKeyTree(subKey, useHklm);
     }
 
     private static void EnsureKeyboardFilterServiceRunning()
@@ -847,68 +778,12 @@ public class KioskLockService : IDisposable
         }
     }
 
-    private static void RestoreKeyboardFilterStatic(RecoveryState? state, ILogger log)
-    {
-        try
-        {
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-                return;
-
-            var scope = new ManagementScope(@"\\.\root\standardcimv2\embedded");
-            scope.Connect();
-
-            if (!string.IsNullOrEmpty(state?.OriginalWekfDisableForAdminValue))
-            {
-                var querySettings = new ObjectQuery("SELECT * FROM WEKF_Settings WHERE Name='DisableKeyboardFilterForAdministrators'");
-                using var searcherSettings = new ManagementObjectSearcher(scope, querySettings);
-                foreach (ManagementObject obj in searcherSettings.Get())
-                {
-                    obj["Value"] = state.OriginalWekfDisableForAdminValue;
-                    obj.Put();
-                }
-            }
-
-            if (!string.IsNullOrEmpty(state?.OriginalWekfForceOffAccessibilityValue))
-            {
-                var queryAccessibility = new ObjectQuery("SELECT * FROM WEKF_Settings WHERE Name='ForceOffAccessibility'");
-                using var searcherAccessibility = new ManagementObjectSearcher(scope, queryAccessibility);
-                foreach (ManagementObject obj in searcherAccessibility.Get())
-                {
-                    obj["Value"] = state.OriginalWekfForceOffAccessibilityValue;
-                    obj.Put();
-                }
-            }
-
-            var queryKeys = new ObjectQuery("SELECT * FROM WEKF_PredefinedKey WHERE Id='Ctrl+Alt+Del' OR Id='Ctrl+Alt+Delete'");
-            using var searcherKeys = new ManagementObjectSearcher(scope, queryKeys);
-            foreach (ManagementObject obj in searcherKeys.Get())
-            {
-                obj["Enabled"] = state?.OriginalWekfCtrlAltDelEnabled ?? false;
-                obj.Put();
-            }
-
-            try
-            {
-                using var wekfClass = new ManagementClass(scope, new ManagementPath("WEKF_PredefinedKey"), null);
-                wekfClass.InvokeMethod("Disable", new object[] { "Ctrl+Alt+Del" });
-            }
-            catch { }
-
-            log.Information("Recovery: WEKF settings successfully restored");
-        }
-        catch (Exception ex)
-        {
-            log.Debug(ex, "Recovery: WEKF unavailable during cleanup.");
-        }
-    }
-
     // Accessibility Hotkey Helpers
 
     private void DisableAccessibilityHotkeys()
     {
         try
         {
-            // StickyKeys
             var sk = new STICKYKEYS { cbSize = (uint)Marshal.SizeOf<STICKYKEYS>() };
             if (SystemParametersInfo(SPI_GETSTICKYKEYS, sk.cbSize, ref sk, 0))
             {
@@ -917,7 +792,6 @@ public class KioskLockService : IDisposable
                 SystemParametersInfo(SPI_SETSTICKYKEYS, sk.cbSize, ref sk, 0);
             }
 
-            // FilterKeys
             var fk = new FILTERKEYS { cbSize = (uint)Marshal.SizeOf<FILTERKEYS>() };
             if (SystemParametersInfo(SPI_GETFILTERKEYS, fk.cbSize, ref fk, 0))
             {
@@ -926,7 +800,6 @@ public class KioskLockService : IDisposable
                 SystemParametersInfo(SPI_SETFILTERKEYS, fk.cbSize, ref fk, 0);
             }
 
-            // ToggleKeys
             var tk = new TOGGLEKEYS { cbSize = (uint)Marshal.SizeOf<TOGGLEKEYS>() };
             if (SystemParametersInfo(SPI_GETTOGGLEKEYS, tk.cbSize, ref tk, 0))
             {
@@ -992,7 +865,7 @@ public class KioskLockService : IDisposable
             {
                 foreach (var p in explorerProcesses)
                 {
-                    try { p.Kill(); } catch { /* best effort */ }
+                    try { p.Kill(); } catch { }
                     finally { p.Dispose(); }
                 }
                 _recovery.ExplorerWasKilled = true;
@@ -1033,209 +906,18 @@ public class KioskLockService : IDisposable
     // Static Recovery Method
 
     /// <summary>
-    /// Checks whether the system has either a recovery journal file OR residual kiosk lockdown
+    /// Checks whether the system has either a recovery journal/script OR residual kiosk lockdown
     /// policies left over in the Windows Registry after a hard power-off (even if recovery.json was lost).
     /// </summary>
-    public static bool HasResidualLockdownState()
-    {
-        if (RecoveryState.NeedsRecovery())
-        {
-            return true;
-        }
-
-        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-        {
-            return false;
-        }
-
-        try
-        {
-            foreach (bool useHklm in new[] { false, true })
-            {
-                if (GetRegistryValue(Constants.ExplorerPolicySubKey, "NoClose", useHklm) == 1 ||
-                    GetRegistryValue(Constants.ExplorerPolicySubKey, "NoLogoff", useHklm) == 1 ||
-                    GetRegistryValue(Constants.SystemPolicySubKey, "DisableTaskMgr", useHklm) == 1)
-                {
-                    return true;
-                }
-            }
-
-            using var ifeoKey = Registry.LocalMachine.OpenSubKey(
-                @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\DisplaySwitch.exe");
-            string? debugger = ifeoKey?.GetValue("Debugger")?.ToString();
-            if (!string.IsNullOrEmpty(debugger) &&
-                debugger.Contains("systray.exe", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-        catch (Exception ex)
-        {
-            Log.Debug(ex, "Error checking for residual lockdown registry keys");
-        }
-
-        return false;
-    }
+    public static bool HasResidualLockdownState() =>
+        WindowsLockdownRecovery.HasResidualLockdownState();
 
     /// <summary>
     /// Restores system state after an ungraceful shutdown or crash using the persisted
     /// <see cref="RecoveryState"/>, or performs a safe fallback restore if the file is missing.
     /// </summary>
-    public static void RestoreFromRecovery(ILogger? logger = null)
-    {
-        var log = logger ?? Log;
-        log.Information("Performing emergency recovery of system state...");
-
-        try
-        {
-            var state = RecoveryState.Load();
-
-            // 1. Show taskbars
-            ShowTaskbar();
-
-            // 2. Always perform baseline cleanup of all known lockdown policy keys first
-            //    so that even a partial/interrupted lockdown leaves zero NoClose/NoLogoff keys behind
-            foreach (bool useHklm in new[] { false, true })
-            {
-                foreach (string name in SystemPolicyValueNames)
-                {
-                    DeleteRegistryValue(Constants.SystemPolicySubKey, name, useHklm);
-                }
-                foreach (string name in ExplorerPolicyValueNames)
-                {
-                    DeleteRegistryValue(Constants.ExplorerPolicySubKey, name, useHklm);
-                }
-                foreach (string name in GroupPolicyExplorerValueNames)
-                {
-                    DeleteRegistryValue(Constants.GroupPolicyExplorerSubKey, name, useHklm);
-                }
-            }
-            DeleteRegistryValue(@"Control Panel\Desktop", "LowLevelHooksTimeout", useHklm: false);
-
-            // Also clean the recorded user SID hive under HKEY_USERS (crucial when running as SYSTEM)
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && !string.IsNullOrWhiteSpace(state?.UserSid))
-            {
-                CleanupUserSidHivePolicies(state.UserSid);
-            }
-
-            // 2b. Re-apply any pre-existing non-null original registry values recorded before lockdown
-            if (state != null && state.OriginalRegistryValues.Any())
-            {
-                foreach (var entry in state.OriginalRegistryValues)
-                {
-                    try
-                    {
-                        string fullPath = entry.Key;
-                        int? originalValue = entry.Value;
-                        bool isHklm = fullPath.StartsWith(@"HKLM\", StringComparison.OrdinalIgnoreCase);
-                        string pathWithoutRoot = (isHklm || fullPath.StartsWith(@"HKCU\", StringComparison.OrdinalIgnoreCase))
-                            ? fullPath[5..]
-                            : fullPath;
-
-                        int lastBackslash = pathWithoutRoot.LastIndexOf('\\');
-                        if (lastBackslash <= 0) continue;
-
-                        string subKey = pathWithoutRoot[..lastBackslash];
-                        string valueName = pathWithoutRoot[(lastBackslash + 1)..];
-
-                        if (originalValue.HasValue)
-                        {
-                            SetRegistryValue(subKey, valueName, originalValue.Value, useHklm: isHklm);
-                        }
-                        else
-                        {
-                            DeleteRegistryValue(subKey, valueName, useHklm: isHklm);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        log.Warning(ex, "Recovery: Failed to revert registry key {Key}", entry.Key);
-                    }
-                }
-            }
-
-            DeleteRegistrySubKeyTree(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\DisplaySwitch.exe", useHklm: true);
-
-            // 3. Re-enable accessibility hotkeys
-            try
-            {
-                uint skFlags = (state != null && state.OriginalStickyKeysFlags != 0)
-                    ? state.OriginalStickyKeysFlags
-                    : (SKF_HOTKEYACTIVE | SKF_CONFIRMHOTKEY);
-                var sk = new STICKYKEYS { cbSize = (uint)Marshal.SizeOf<STICKYKEYS>(), dwFlags = skFlags };
-                SystemParametersInfo(SPI_SETSTICKYKEYS, sk.cbSize, ref sk, SPIF_SENDCHANGE);
-
-                uint fkFlags = (state != null && state.OriginalFilterKeysFlags != 0)
-                    ? state.OriginalFilterKeysFlags
-                    : (FKF_HOTKEYACTIVE | FKF_CONFIRMHOTKEY);
-                var fk = new FILTERKEYS { cbSize = (uint)Marshal.SizeOf<FILTERKEYS>(), dwFlags = fkFlags };
-                SystemParametersInfo(SPI_SETFILTERKEYS, fk.cbSize, ref fk, SPIF_SENDCHANGE);
-
-                uint tkFlags = (state != null && state.OriginalToggleKeysFlags != 0)
-                    ? state.OriginalToggleKeysFlags
-                    : (TKF_HOTKEYACTIVE | TKF_CONFIRMHOTKEY);
-                var tk = new TOGGLEKEYS { cbSize = (uint)Marshal.SizeOf<TOGGLEKEYS>(), dwFlags = tkFlags };
-                SystemParametersInfo(SPI_SETTOGGLEKEYS, tk.cbSize, ref tk, SPIF_SENDCHANGE);
-            }
-            catch (Exception ex)
-            {
-                log.Warning(ex, "Recovery: Failed to restore accessibility hotkeys");
-            }
-
-            // 4. Restart explorer if needed
-            var explorerProcs = Process.GetProcessesByName("explorer");
-            bool explorerRunning = explorerProcs.Length > 0;
-            foreach (var ep in explorerProcs) ep.Dispose();
-
-            if (state?.ExplorerWasKilled == true || !explorerRunning)
-            {
-                RestartExplorer();
-            }
-
-            // 5. Restore Keyboard Filter (WEKF)
-            RestoreKeyboardFilterStatic(state, log);
-
-            // 6. Unregister boot recovery scheduled task and clear recovery files
-            UnregisterEmergencyRecoveryTask();
-            RecoveryState.ClearRecoveryFile();
-            log.Information("System state successfully restored");
-        }
-        catch (Exception ex)
-        {
-            log.Error(ex, "Critical error during RestoreFromRecovery");
-        }
-    }
-
-    private static void CleanupUserSidHivePolicies(string userSid)
-    {
-        try
-        {
-            foreach (string name in SystemPolicyValueNames)
-            {
-                DeleteUsersRegistryValue($@"{userSid}\{Constants.SystemPolicySubKey}", name);
-            }
-            foreach (string name in ExplorerPolicyValueNames)
-            {
-                DeleteUsersRegistryValue($@"{userSid}\{Constants.ExplorerPolicySubKey}", name);
-            }
-            foreach (string name in GroupPolicyExplorerValueNames)
-            {
-                DeleteUsersRegistryValue($@"{userSid}\{Constants.GroupPolicyExplorerSubKey}", name);
-            }
-            DeleteUsersRegistryValue($@"{userSid}\Control Panel\Desktop", "LowLevelHooksTimeout");
-        }
-        catch { }
-    }
-
-    private static void DeleteUsersRegistryValue(string subKeyUnderUsers, string valueName)
-    {
-        try
-        {
-            using var key = Registry.Users.OpenSubKey(subKeyUnderUsers, writable: true);
-            key?.DeleteValue(valueName, throwOnMissingValue: false);
-        }
-        catch { }
-    }
+    public static void RestoreFromRecovery(ILogger? logger = null) =>
+        WindowsLockdownRecovery.RestoreFromRecovery(logger ?? Log);
 
     // IDisposable
 
