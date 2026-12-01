@@ -2,6 +2,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Input;
 using ExamBro.Core;
+using ExamBro.Core.Navigation;
 using Microsoft.Web.WebView2.Core;
 using Serilog;
 
@@ -43,6 +44,8 @@ public partial class TestUrlWindow : Window
             var envOptions = new CoreWebView2EnvironmentOptions("--ignore-certificate-errors --allow-insecure-localhost");
             var env = await CoreWebView2Environment.CreateAsync(null, userDataFolder, envOptions);
             await webView.EnsureCoreWebView2Async(env);
+            await webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+                WebViewPasswordUiPolicy.GetSuppressNativeRevealScript());
 
             _isInitialized = true;
             webView.CoreWebView2.ServerCertificateErrorDetected += (s, args) =>

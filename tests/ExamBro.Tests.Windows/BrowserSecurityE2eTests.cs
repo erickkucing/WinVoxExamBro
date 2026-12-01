@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Text.Json;
 using ExamBro.Core;
 using ExamBro.Exam.Services;
 using ExamBro.Tests.Windows.Fixtures;
@@ -420,6 +421,171 @@ public sealed class BrowserSecurityE2eTests
         catch
         {
             ExamAppHost.CaptureFailureScreenshot("E2E14_ExitDialogToggle");
+            throw;
+        }
+    }
+
+    private static string? UnwrapCdpString(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.String)
+        {
+            return element.GetString();
+        }
+
+        if (element.ValueKind == JsonValueKind.Object &&
+            element.TryGetProperty("value", out var valueProp) &&
+            valueProp.ValueKind == JsonValueKind.String)
+        {
+            return valueProp.GetString();
+        }
+
+        return null;
+    }
+
+    [Fact]
+    public async Task E2E16_LoginPage_SuppressesEdgeNativePasswordRevealAndKeepsSingleCbtToggle()
+    {
+        await using var server = await FakeCbtServer.StartAsync();
+        using var host = new ExamAppHost(preferDebug: true);
+
+        var cfg = ExamAppHost.CreateE2eConfig($"{server.BaseUrl}/exam/workspace/e2e-16", kioskMode: false, devSafeAllowedInRelease: true);
+        host.Configure(embeddedConfig: cfg);
+
+        try
+        {
+            host.Launch(devSafe: true, enableCdp: true);
+            await WaitForRequestAsync(server, "/exam/workspace/e2e-16", TimeSpan.FromSeconds(25));
+
+            await using var cdp = await CdpClient.ConnectAsync(host.CdpPort!.Value, TimeSpan.FromSeconds(20));
+
+            await cdp.NavigateAsync($"{server.BaseUrl}/login");
+            await WaitForRequestAsync(server, "/login", TimeSpan.FromSeconds(15));
+
+            bool domReady = false;
+            var readyDeadline = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < readyDeadline)
+            {
+                var readyRes = await cdp.EvaluateAsync(
+                    "JSON.stringify({ ready: Boolean(document.getElementById('password') && document.querySelector('[data-password-toggle=\"password\"]')) })");
+                string? readyJson = UnwrapCdpString(readyRes);
+                if (!string.IsNullOrEmpty(readyJson))
+                {
+                    using var doc = JsonDocument.Parse(readyJson);
+                    if (doc.RootElement.TryGetProperty("ready", out var r) && r.GetBoolean())
+                    {
+                        domReady = true;
+                        break;
+                    }
+                }
+                await Task.Delay(200);
+            }
+
+            Assert.True(domReady, "FakeCbtServer /login password form did not render inside WebView2.");
+
+            var inspectRes = await cdp.EvaluateAsync("""
+                JSON.stringify((function () {
+                  var styleEls = Array.from(document.querySelectorAll('#exambro-hide-native-password-reveal'));
+                  var adoptedRules = [];
+                  try {
+                    Array.from(document.adoptedStyleSheets || []).forEach(function (sheet) {
+                      Array.from(sheet.cssRules || []).forEach(function (rule) {
+                        adoptedRules.push(rule.cssText || '');
+                      });
+                    });
+                  } catch (e) {}
+                  var styleRules = [];
+                  styleEls.forEach(function (el) {
+                    try {
+                      if (el.sheet && el.sheet.cssRules) {
+                        Array.from(el.sheet.cssRules).forEach(function (rule) {
+                          styleRules.push(rule.cssText || '');
+                        });
+                      }
+                    } catch (e) {}
+                  });
+                  return {
+                    styleCount: styleEls.length,
+                    styleText: styleEls.map(function (el) { return el.textContent || ''; }).join('\n'),
+                    adoptedSheetCount: (document.adoptedStyleSheets || []).length,
+                    adoptedRules: adoptedRules,
+                    styleRules: styleRules,
+                    toggleCount: document.querySelectorAll('[data-password-toggle]').length,
+                    pwdToggleCount: document.querySelectorAll('[data-password-toggle="password"]').length
+                  };
+                })())
+                """);
+
+            string? inspectJson = UnwrapCdpString(inspectRes);
+            Assert.False(string.IsNullOrWhiteSpace(inspectJson), "Failed to inspect /login DOM via CDP.");
+
+            using var inspectDoc = JsonDocument.Parse(inspectJson!);
+            var root = inspectDoc.RootElement;
+
+            int styleCount = root.GetProperty("styleCount").GetInt32();
+            int adoptedSheetCount = root.GetProperty("adoptedSheetCount").GetInt32();
+            int toggleCount = root.GetProperty("toggleCount").GetInt32();
+            int pwdToggleCount = root.GetProperty("pwdToggleCount").GetInt32();
+            string styleText = root.GetProperty("styleText").GetString() ?? string.Empty;
+            var adoptedRules = root.GetProperty("adoptedRules").EnumerateArray().Select(x => x.GetString() ?? string.Empty).ToList();
+            var styleRules = root.GetProperty("styleRules").EnumerateArray().Select(x => x.GetString() ?? string.Empty).ToList();
+
+            Assert.Equal(1, toggleCount);
+            Assert.Equal(1, pwdToggleCount);
+            Assert.InRange(styleCount, 0, 1);
+            Assert.True(styleCount > 0 || adoptedRules.Count > 0,
+                $"Expected native reveal suppression stylesheet/style on /login (styleCount={styleCount}, adoptedSheetCount={adoptedSheetCount}).");
+
+            var allCssRules = adoptedRules.Concat(styleRules).ToList();
+            string combinedCss = string.Join("\n", allCssRules) + "\n" + styleText;
+            Assert.Contains("::-ms-reveal", combinedCss, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("::-ms-clear", combinedCss, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("none", combinedCss, StringComparison.OrdinalIgnoreCase);
+
+            foreach (string rule in allCssRules)
+            {
+                bool hasReveal = rule.Contains("::-ms-reveal", StringComparison.OrdinalIgnoreCase);
+                bool hasClear = rule.Contains("::-ms-clear", StringComparison.OrdinalIgnoreCase);
+                Assert.False(hasReveal && hasClear, $"Comma-joined selector rule detected in Edge WebView2: {rule}");
+            }
+
+            // Clicking custom CBT toggle switches #password type and keeps toggle count === 1
+            var toggleRes = await cdp.EvaluateAsync("""
+                JSON.stringify((function () {
+                  var input = document.getElementById('password');
+                  var btn = document.querySelector('[data-password-toggle="password"]');
+                  var beforeType = input.type;
+                  btn.click();
+                  var afterRevealType = input.type;
+                  var afterRevealPressed = btn.getAttribute('aria-pressed');
+                  btn.click();
+                  var afterHideType = input.type;
+                  var afterHidePressed = btn.getAttribute('aria-pressed');
+                  return {
+                    beforeType: beforeType,
+                    afterRevealType: afterRevealType,
+                    afterRevealPressed: afterRevealPressed,
+                    afterHideType: afterHideType,
+                    afterHidePressed: afterHidePressed,
+                    toggleCountAfter: document.querySelectorAll('[data-password-toggle]').length
+                  };
+                })())
+                """);
+
+            string? toggleJson = UnwrapCdpString(toggleRes);
+            Assert.False(string.IsNullOrWhiteSpace(toggleJson), "Failed to toggle password visibility via CDP.");
+
+            using var toggleDoc = JsonDocument.Parse(toggleJson!);
+            var t = toggleDoc.RootElement;
+            Assert.Equal("password", t.GetProperty("beforeType").GetString());
+            Assert.Equal("text", t.GetProperty("afterRevealType").GetString());
+            Assert.Equal("true", t.GetProperty("afterRevealPressed").GetString());
+            Assert.Equal("password", t.GetProperty("afterHideType").GetString());
+            Assert.Equal("false", t.GetProperty("afterHidePressed").GetString());
+            Assert.Equal(1, t.GetProperty("toggleCountAfter").GetInt32());
+        }
+        catch
+        {
+            ExamAppHost.CaptureFailureScreenshot("E2E16_LoginPasswordReveal");
             throw;
         }
     }

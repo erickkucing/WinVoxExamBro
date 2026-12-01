@@ -66,10 +66,49 @@ public sealed class FakeCbtServer : IAsyncDisposable
 
         app.MapGet("/login", () => Results.Content(
             """
-            <!doctype html><html><head><meta charset="utf-8"><title>CBT Login</title></head>
+            <!doctype html><html><head><meta charset="utf-8"><title>CBT Login</title>
+            <style>
+              .relative { position: relative; max-width: 360px; }
+              .hidden { display: none; }
+              #password { width: 100%; height: 48px; padding: 12px 48px 12px 12px; box-sizing: border-box; }
+              [data-password-toggle] { position: absolute; top: 50%; transform: translateY(-50%); right: 0; width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+            </style>
+            </head>
             <body>
               <h1>Login Ujian</h1>
+              <form id="login-form">
+                <div class="relative">
+                  <input type="password" id="password" name="password" autocomplete="current-password" placeholder="Kata sandi akun" />
+                  <button type="button"
+                          data-password-toggle="password"
+                          aria-pressed="false"
+                          aria-controls="password"
+                          aria-label="Tampilkan kata sandi"
+                          title="Tampilkan kata sandi">
+                    <span class="eye-show-icon">Show</span>
+                    <span class="hidden eye-hide-icon">Hide</span>
+                  </button>
+                </div>
+              </form>
               <a id="start-link" href="/exam/workspace/e2e-session-1">Masuk Ujian</a>
+              <script>
+                document.addEventListener('click', function (e) {
+                  var btn = e.target && e.target.closest ? e.target.closest('[data-password-toggle]') : null;
+                  if (!btn) return;
+                  e.preventDefault();
+                  var targetId = btn.getAttribute('data-password-toggle');
+                  var input = targetId ? document.getElementById(targetId) : null;
+                  if (!input) return;
+                  var reveal = input.type === 'password';
+                  input.type = reveal ? 'text' : 'password';
+                  btn.setAttribute('aria-pressed', reveal ? 'true' : 'false');
+                  btn.setAttribute('title', reveal ? 'Sembunyikan kata sandi' : 'Tampilkan kata sandi');
+                  var showIcon = btn.querySelector('.eye-show-icon');
+                  var hideIcon = btn.querySelector('.eye-hide-icon');
+                  if (showIcon) showIcon.classList.toggle('hidden', reveal);
+                  if (hideIcon) hideIcon.classList.toggle('hidden', !reveal);
+                });
+              </script>
             </body></html>
             """,
             "text/html"));

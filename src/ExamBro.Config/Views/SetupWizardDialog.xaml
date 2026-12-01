@@ -29,14 +29,13 @@
                     <TextBlock x:Name="TxtHeaderSubtitle" 
                                Text="Langkah 1 dari 5: Selamat Datang" 
                                FontSize="12" 
-                               Foreground="#BBDEFB" 
+                               Foreground="#E2E8F0" 
                                Margin="0,2,0,0"/>
                 </StackPanel>
-                <TextBlock Grid.Column="1" 
-                           Text="⚙" 
-                           FontSize="28" 
-                           Foreground="White" 
-                           VerticalAlignment="Center"/>
+                <Canvas Grid.Column="1" Width="28" Height="28" VerticalAlignment="Center">
+                    <Path Stroke="#FFFFFF" StrokeThickness="1.8" StrokeLineJoin="Round" Data="M 22.17,12.04 L 25.50,12.46 L 25.50,15.54 L 22.17,15.96 L 21.16,18.39 L 23.22,21.04 L 21.04,23.22 L 18.39,21.16 L 15.96,22.17 L 15.54,25.50 L 12.46,25.50 L 12.04,22.17 L 9.61,21.16 L 6.96,23.22 L 4.78,21.04 L 6.84,18.39 L 5.83,15.96 L 2.50,15.54 L 2.50,12.46 L 5.83,12.04 L 6.84,9.61 L 4.78,6.96 L 6.96,4.78 L 9.61,6.84 L 12.04,5.83 L 12.46,2.50 L 15.54,2.50 L 15.96,5.83 L 18.39,6.84 L 21.04,4.78 L 23.22,6.96 L 21.16,9.61 Z"/>
+                    <Ellipse Canvas.Left="10" Canvas.Top="10" Width="8" Height="8" Stroke="#FFFFFF" StrokeThickness="1.8"/>
+                </Canvas>
             </Grid>
         </Border>
 
@@ -46,9 +45,6 @@
                 <!-- Step 1: Welcome -->
                 <Grid x:Name="PanelStep1" Visibility="Visible">
                     <StackPanel VerticalAlignment="Center">
-                        <Border Width="60" Height="60" CornerRadius="30" Background="#E3F2FD" HorizontalAlignment="Center" Margin="0,0,0,16">
-                            <TextBlock Text="🚀" FontSize="30" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                        </Border>
                         <TextBlock Text="Selamat Datang di ExamBro" 
                                    FontSize="20" 
                                    FontWeight="Bold" 
@@ -179,6 +175,7 @@
                                    Foreground="#B91C1C"
                                    FontSize="12"
                                    TextWrapping="Wrap"
+                                   AutomationProperties.LiveSetting="Assertive"
                                    Visibility="Collapsed"/>
                     </StackPanel>
                 </Grid>
@@ -291,6 +288,7 @@
                                    Foreground="#B91C1C"
                                    FontSize="12"
                                    TextWrapping="Wrap"
+                                   AutomationProperties.LiveSetting="Assertive"
                                    Visibility="Collapsed"/>
                     </StackPanel>
                 </Grid>
@@ -309,13 +307,19 @@
                                    Foreground="{StaticResource SecondaryTextBrush}" 
                                    Margin="0,0,0,16"/>
 
-                        <TextBlock Text="Start URL (harus diawali http:// atau https://):" FontWeight="SemiBold" Margin="0,0,0,2"/>
+                        <Label Target="{Binding ElementName=TxtStartUrl}"
+                               Content="Start URL (harus diawali http:// atau https://):"
+                               FontWeight="SemiBold"
+                               Foreground="#1E293B"
+                               Padding="0"
+                               Margin="0,0,0,4"/>
                         <TextBox x:Name="TxtStartUrl" 
                                  Text="https://ujian.contoh.sch.id/login" 
                                  FontFamily="Consolas" 
                                  FontSize="13" 
                                  Height="32" 
-                                 Margin="0,0,0,10"/>
+                                 Margin="0,0,0,10"
+                                 AutomationProperties.Name="Start URL"/>
 
                         <CheckBox x:Name="ChkAutoAllowHost" 
                                   Content="Otomatis izinkan seluruh pola path dari domain host ini" 
@@ -326,6 +330,7 @@
                                    Foreground="{StaticResource ErrorBrush}" 
                                    FontSize="12" 
                                    TextWrapping="Wrap" 
+                                   AutomationProperties.LiveSetting="Assertive"
                                    Visibility="Collapsed"/>
                     </StackPanel>
                 </Grid>
@@ -398,6 +403,7 @@
 
                     <Button x:Name="BtnNext" 
                             Content="Lanjut" 
+                            IsDefault="True"
                             Style="{StaticResource PrimaryButton}" 
                             Width="90" 
                             Click="BtnNext_Click"/>

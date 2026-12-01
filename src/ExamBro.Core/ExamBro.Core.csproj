@@ -13,6 +13,7 @@
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="Resources\logo.png" />
+    <EmbeddedResource Include="Resources\hide-native-password-reveal.js" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="ExamBro.Tests" />

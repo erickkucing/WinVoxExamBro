@@ -25,7 +25,8 @@
             <Setter Property="BorderThickness" Value="0"/>
             <Setter Property="FontSize" Value="14"/>
             <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Focusable" Value="True"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource ExamFocusVisualStyle}"/>
             <Setter Property="ClickMode" Value="Press"/>
             <Setter Property="Template">
                 <Setter.Value>
@@ -119,7 +120,8 @@
                             Padding="6,2"
                             Margin="2,0"
                             Cursor="Hand"
-                            Focusable="False">
+                            Focusable="True"
+                            FocusVisualStyle="{StaticResource ExamFocusVisualStyle}">
                         <Button.Template>
                             <ControlTemplate TargetType="Button">
                                 <Border Background="{TemplateBinding Background}" CornerRadius="4" Padding="{TemplateBinding Padding}">
@@ -153,7 +155,10 @@
                     <!-- Current Domain Info -->
                     <Border Background="#0F172A" CornerRadius="4" Padding="8,4" Margin="4,0">
                         <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="🔒 " Foreground="#22C55E" FontSize="11" VerticalAlignment="Center"/>
+                            <Canvas Width="12" Height="12" Margin="0,0,5,0" VerticalAlignment="Center">
+                                <Path Stroke="#22C55E" StrokeThickness="1.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M 3.5,5.5 V 3.8 A 2.5,2.5 0 0 1 8.5,3.8 V 5.5"/>
+                                <Rectangle Canvas.Left="2" Canvas.Top="5.5" Width="8" Height="5.5" RadiusX="1.2" RadiusY="1.2" Fill="#22C55E"/>
+                            </Canvas>
                             <TextBlock Text="{Binding CurrentDomain}"
                                        Foreground="#CBD5E1"
                                        FontSize="12"
@@ -171,7 +176,7 @@
                                FontSize="13"
                                FontWeight="SemiBold"
                                VerticalAlignment="Center"/>
-                    <TextBlock Text=" • " Foreground="#94A3B8" FontSize="12" VerticalAlignment="Center" Margin="6,0"/>
+                    <Ellipse Width="4" Height="4" Fill="#94A3B8" VerticalAlignment="Center" Margin="8,0"/>
                     <TextBlock Text="{Binding UserInfo}"
                                Foreground="#CBD5E1"
                                FontSize="12"
@@ -215,15 +220,32 @@
             <wv2:WebView2 x:Name="webView"/>
 
             <!-- WebView2 Engine Failure Fallback Overlay -->
-            <Grid x:Name="pnlWebViewInitError" Visibility="Collapsed" Background="#0F172A">
+            <Grid x:Name="pnlWebViewInitError"
+                  Visibility="Collapsed"
+                  Background="#0F172A"
+                  KeyboardNavigation.TabNavigation="Cycle"
+                  FocusManager.IsFocusScope="True">
                 <Border Width="500" Background="#1E293B" CornerRadius="12" Padding="36" HorizontalAlignment="Center" VerticalAlignment="Center" BorderBrush="#EF4444" BorderThickness="1.5">
                     <StackPanel HorizontalAlignment="Center">
                         <Border Width="64" Height="64" CornerRadius="32" Background="#450A0A" Margin="0,0,0,16" HorizontalAlignment="Center">
-                            <TextBlock Text="⚠" FontSize="34" Foreground="#EF4444" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            <Canvas Width="32" Height="32" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                <Path Stroke="#EF4444" StrokeThickness="2.5" StrokeLineJoin="Round" Data="M 16,4 L 29,27 L 3,27 Z"/>
+                                <Path Stroke="#EF4444" StrokeThickness="2.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M 16,12.5 L 16,19.5"/>
+                                <Ellipse Canvas.Left="14.5" Canvas.Top="22" Width="3" Height="3" Fill="#EF4444"/>
+                            </Canvas>
                         </Border>
                         <TextBlock Text="Gagal Memuat Mesin Browser" FontSize="20" FontWeight="Bold" Foreground="#F8FAFC" HorizontalAlignment="Center" Margin="0,0,0,12"/>
                         <TextBlock Text="Komponen Microsoft Edge WebView2 Runtime tidak dapat diinisialisasi atau belum terpasang di sistem ini. Silakan hubungi proktor atau administrator ujian." FontSize="14" Foreground="#CBD5E1" TextWrapping="Wrap" TextAlignment="Center" Margin="0,0,0,24"/>
-                        <Button Content="Tutup Aplikasi" Width="160" Height="40" Background="#DC2626" Foreground="#FFFFFF" FontWeight="SemiBold" Cursor="Hand" Click="BtnInitErrorExit_Click">
+                        <Button x:Name="btnInitErrorExit"
+                                Content="Tutup Aplikasi"
+                                Width="160"
+                                Height="40"
+                                Background="#DC2626"
+                                Foreground="#FFFFFF"
+                                FontWeight="SemiBold"
+                                Cursor="Hand"
+                                FocusVisualStyle="{StaticResource ExamFocusVisualStyle}"
+                                Click="BtnInitErrorExit_Click">
                             <Button.Template>
                                 <ControlTemplate TargetType="Button">
                                     <Border x:Name="btnExitBorder" Background="{TemplateBinding Background}" CornerRadius="6">
@@ -245,13 +267,22 @@
             </Grid>
 
             <!-- Security Warning Overlay (Auto-dismisses in 5s) -->
-            <views:WarningOverlay x:Name="warningOverlay" Visibility="Collapsed"/>
+            <views:WarningOverlay x:Name="warningOverlay"
+                                  Visibility="Collapsed"
+                                  KeyboardNavigation.TabNavigation="Cycle"
+                                  FocusManager.IsFocusScope="True"/>
 
             <!-- Lockout Overlay (Requires Proctor Unlock) -->
-            <views:LockScreen x:Name="lockScreen" Visibility="Collapsed"/>
+            <views:LockScreen x:Name="lockScreen"
+                              Visibility="Collapsed"
+                              KeyboardNavigation.TabNavigation="Cycle"
+                              FocusManager.IsFocusScope="True"/>
 
             <!-- Completion Overlay (Exam Finish Countdown) -->
-            <views:CompletionOverlay x:Name="completionOverlay" Visibility="Collapsed"/>
+            <views:CompletionOverlay x:Name="completionOverlay"
+                                     Visibility="Collapsed"
+                                     KeyboardNavigation.TabNavigation="Cycle"
+                                     FocusManager.IsFocusScope="True"/>
         </Grid>
     </Grid>
 </Window>

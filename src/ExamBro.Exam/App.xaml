@@ -12,7 +12,7 @@
         <SolidColorBrush x:Key="TextMainBrush" Color="#1E293B" />
         <SolidColorBrush x:Key="TextSubBrush" Color="#475569" />
 
-        <!-- Shared accessible focus ring for keyboard navigation -->
+        <!-- Shared accessible focus ring for keyboard navigation (>=3:1 across light and dark exam surfaces) -->
         <Style x:Key="ExamFocusVisualStyle">
             <Setter Property="Control.Template">
                 <Setter.Value>
@@ -20,7 +20,7 @@
                         <Rectangle Margin="-3"
                                    RadiusX="6"
                                    RadiusY="6"
-                                   Stroke="#2563EB"
+                                   Stroke="#3B82F6"
                                    StrokeThickness="2"
                                    SnapsToDevicePixels="True"/>
                     </ControlTemplate>
@@ -33,6 +33,7 @@
             <Setter Property="Background" Value="#FFFFFF"/>
             <Setter Property="BorderBrush" Value="#64748B"/>
             <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="1"/>
             <Setter Property="CornerRadius" Value="6"/>
             <Setter Property="Height" Value="42"/>
             <Setter Property="SnapsToDevicePixels" Value="True"/>
@@ -43,6 +44,7 @@
                 <Trigger Property="IsKeyboardFocusWithin" Value="True">
                     <Setter Property="BorderBrush" Value="#1D4ED8"/>
                     <Setter Property="BorderThickness" Value="2"/>
+                    <Setter Property="Padding" Value="0"/>
                 </Trigger>
                 <Trigger Property="IsEnabled" Value="False">
                     <Setter Property="Background" Value="#F1F5F9"/>
@@ -55,6 +57,7 @@
             <Setter Property="Background" Value="#0D1117"/>
             <Setter Property="BorderBrush" Value="#6E7681"/>
             <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="1"/>
             <Setter Property="CornerRadius" Value="6"/>
             <Setter Property="Height" Value="44"/>
             <Setter Property="SnapsToDevicePixels" Value="True"/>
@@ -65,6 +68,7 @@
                 <Trigger Property="IsKeyboardFocusWithin" Value="True">
                     <Setter Property="BorderBrush" Value="#60A5FA"/>
                     <Setter Property="BorderThickness" Value="2"/>
+                    <Setter Property="Padding" Value="0"/>
                 </Trigger>
                 <Trigger Property="IsEnabled" Value="False">
                     <Setter Property="Background" Value="#161B22"/>
@@ -74,9 +78,9 @@
         </Style>
 
         <Style x:Key="PasswordRevealToggleStyle" TargetType="ToggleButton">
-            <Setter Property="Width" Value="38"/>
-            <Setter Property="Height" Value="38"/>
-            <Setter Property="Margin" Value="0,1,2,1"/>
+            <Setter Property="Width" Value="36"/>
+            <Setter Property="Height" Value="36"/>
+            <Setter Property="Margin" Value="0"/>
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="Foreground" Value="#334155"/>
             <Setter Property="BorderThickness" Value="0"/>
@@ -127,9 +131,9 @@
         </Style>
 
         <Style x:Key="DarkPasswordRevealToggleStyle" TargetType="ToggleButton">
-            <Setter Property="Width" Value="40"/>
-            <Setter Property="Height" Value="40"/>
-            <Setter Property="Margin" Value="0,1,2,1"/>
+            <Setter Property="Width" Value="38"/>
+            <Setter Property="Height" Value="38"/>
+            <Setter Property="Margin" Value="0"/>
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="Foreground" Value="#CBD5E1"/>
             <Setter Property="BorderThickness" Value="0"/>

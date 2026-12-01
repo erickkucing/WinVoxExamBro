@@ -398,9 +398,16 @@ public partial class ExamWindow : Window
 
     private async Task InjectProjectCbtBridgeAsync()
     {
+        await webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
+            WebViewPasswordUiPolicy.GetSuppressNativeRevealScript());
+        if (_isClosingCleanly || webView.CoreWebView2 == null)
+        {
+            return;
+        }
+
         string bridgeScript = GetCbtBridgeScript();
         await webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(bridgeScript);
-        Log.Information("Injected LouisVoxExamApp JavaScript bridge for projectCBT with high network tolerance.");
+        Log.Information("Injected native password reveal suppression and LouisVoxExamApp JavaScript bridge for projectCBT.");
     }
 
     private async Task ApplyAudioSettingsAsync()
@@ -775,7 +782,7 @@ public partial class ExamWindow : Window
 
         _overlayTracker.SetWarningVisible(true);
         warningOverlay.ShowWarning(msg, count);
-        SetWebOverlayActive(_overlayTracker.IsWebOverlayActive);
+        SyncWebOverlayActive();
     }
 
     private void ShowLockOverlay(string reason)
@@ -783,7 +790,7 @@ public partial class ExamWindow : Window
         _overlayTracker.SetLockVisible(true);
         warningOverlay.HideWithoutNotify();
         lockScreen.ShowLock(reason);
-        SetWebOverlayActive(_overlayTracker.IsWebOverlayActive);
+        SyncWebOverlayActive();
     }
 
     private void ApplyOverlayTrackerToViews()
@@ -801,13 +808,28 @@ public partial class ExamWindow : Window
             completionOverlay.HideCompletion();
         }
 
-        SetWebOverlayActive(_overlayTracker.IsWebOverlayActive);
+        SyncWebOverlayActive();
     }
 
     private void OnWarningOverlayDismissed()
     {
         _overlayTracker.SetWarningVisible(false);
-        SetWebOverlayActive(_overlayTracker.IsWebOverlayActive);
+        SyncWebOverlayActive();
+    }
+
+    private void SyncWebOverlayActive()
+    {
+        bool isOverlayActive = _overlayTracker.IsWebOverlayActive;
+        RunOnUiThread(() =>
+        {
+            if (webView != null)
+            {
+                // Disable WebView2 hit-testing and keyboard Tab entry while an opaque overlay or ExitDialog is active,
+                // without ever altering topToolbar.IsEnabled, topToolbar.Visibility, or webView.Visibility.
+                webView.IsEnabled = !isOverlayActive;
+            }
+            SetWebOverlayActive(isOverlayActive);
+        });
     }
 
     private void ExecuteWebScriptSafe(string js)
@@ -1119,6 +1141,31 @@ public partial class ExamWindow : Window
             }
         }
 
+        // Keyboard zoom shortcuts (Ctrl+Plus, Ctrl+Minus, Ctrl+0) when no overlay is active.
+        if (!_overlayTracker.IsWebOverlayActive &&
+            Keyboard.Modifiers.HasFlag(ModifierKeys.Control) &&
+            !Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))
+        {
+            bool isShiftHeld = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
+            ICommand? zoomCommand = realKey switch
+            {
+                Key.OemPlus or Key.Add => _viewModel.ZoomInCommand,
+                Key.OemMinus or Key.Subtract when !isShiftHeld => _viewModel.ZoomOutCommand,
+                Key.D0 or Key.NumPad0 when !isShiftHeld => _viewModel.ResetZoomCommand,
+                _ => null
+            };
+
+            if (zoomCommand != null)
+            {
+                if (zoomCommand.CanExecute(null))
+                {
+                    zoomCommand.Execute(null);
+                }
+                e.Handled = true;
+                return;
+            }
+        }
+
         // Fallback for dev mode where low-level keyboard hook is not installed
         if (_isDevSafe && (e.Key == Key.Escape || (Keyboard.Modifiers.HasFlag(ModifierKeys.Control) && e.Key == Key.B)))
         {
@@ -1271,7 +1318,7 @@ public partial class ExamWindow : Window
         if (Mouse.Captured != null) Mouse.Capture(null);
         _focusGuard?.SetSuspended(true);
         _keyboardHook?.SetSuspended(true);
-        SetWebOverlayActive(_overlayTracker.IsWebOverlayActive);
+        SyncWebOverlayActive();
         try
         {
             var dialog = new ExitDialog(_config, _exitAttemptTracker)
@@ -1293,7 +1340,7 @@ public partial class ExamWindow : Window
             if (Mouse.Captured != null) Mouse.Capture(null);
             if (!_isClosingCleanly)
             {
-                SetWebOverlayActive(_overlayTracker.IsWebOverlayActive);
+                SyncWebOverlayActive();
                 _keyboardHook?.SetSuspended(false);
                 _focusGuard?.SetSuspended(false);
                 _focusGuard?.ReclaimFocus();
@@ -1304,7 +1351,7 @@ public partial class ExamWindow : Window
     private void OnLockScreenUnlocked()
     {
         _overlayTracker.SetLockVisible(false);
-        SetWebOverlayActive(_overlayTracker.IsWebOverlayActive);
+        SyncWebOverlayActive();
         _violationManager?.ResetCount(ViolationEventType.FocusLost);
         _violationManager?.ResetCount(ViolationEventType.BlockedKey);
         _violationManager?.ResetCount(ViolationEventType.BlockedProcess);

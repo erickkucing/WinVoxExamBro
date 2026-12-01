@@ -67,11 +67,14 @@ public partial class SetupWizardDialog : Window
         BtnBack.IsEnabled = _currentStep > 0;
         BtnNext.Visibility = _currentStep < 4 ? Visibility.Visible : Visibility.Collapsed;
         BtnFinish.Visibility = _currentStep == 4 ? Visibility.Visible : Visibility.Collapsed;
+        BtnNext.IsDefault = _currentStep < 4;
+        BtnFinish.IsDefault = _currentStep == 4;
 
         switch (_currentStep)
         {
             case 0:
                 TxtHeaderSubtitle.Text = "Langkah 1 dari 5: Selamat Datang";
+                Dispatcher.BeginInvoke(DispatcherPriority.Input, () => BtnNext.Focus());
                 break;
             case 1:
                 TxtHeaderSubtitle.Text = "Langkah 2 dari 5: Password Administrator";
@@ -83,11 +86,12 @@ public partial class SetupWizardDialog : Window
                 break;
             case 3:
                 TxtHeaderSubtitle.Text = "Langkah 4 dari 5: Alamat URL Ujian";
-                TxtStartUrl.Focus();
+                Dispatcher.BeginInvoke(DispatcherPriority.Input, () => TxtStartUrl.Focus());
                 break;
             case 4:
                 TxtHeaderSubtitle.Text = "Langkah 5 dari 5: Ringkasan & Konfirmasi";
                 TxtSummaryUrl.Text = TxtStartUrl.Text.Trim();
+                Dispatcher.BeginInvoke(DispatcherPriority.Input, () => BtnFinish.Focus());
                 break;
         }
     }

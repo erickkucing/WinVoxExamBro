@@ -1,4 +1,5 @@
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using ExamBro.Core.Models;
 using ExamBro.Core.Navigation;
@@ -208,5 +209,169 @@ public class OverlayAndUiInvariantsTests
         Assert.NotNull(confirmBtn);
         Assert.Equal("True", cancelBtn!.Attribute("IsCancel")?.Value);
         Assert.Equal("True", confirmBtn!.Attribute("IsDefault")?.Value);
+    }
+
+    [Fact]
+    public void OverlayFocusTraps_CycleTabNavigationAndKeepToolbarFocusable()
+    {
+        XNamespace wpf = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+        var examDoc = LoadRepoXml("src/ExamBro.Exam/Views/ExamWindow.xaml");
+        foreach (string overlayName in new[] { "pnlWebViewInitError", "warningOverlay", "lockScreen", "completionOverlay" })
+        {
+            var overlay = examDoc.Descendants()
+                .FirstOrDefault(e => e.Attribute(x + "Name")?.Value == overlayName);
+            Assert.NotNull(overlay);
+            Assert.Equal("Cycle", overlay!.Attribute("KeyboardNavigation.TabNavigation")?.Value);
+            Assert.Equal("True", overlay.Attribute("FocusManager.IsFocusScope")?.Value);
+        }
+
+        // ToolbarButtonStyle and btnZoomReset must stay keyboard-focusable with ExamFocusVisualStyle
+        var toolbarStyle = examDoc.Descendants(wpf + "Style")
+            .FirstOrDefault(e => e.Attribute(x + "Key")?.Value == "ToolbarButtonStyle");
+        Assert.NotNull(toolbarStyle);
+
+        var focusableSetter = toolbarStyle!.Elements(wpf + "Setter")
+            .FirstOrDefault(s => s.Attribute("Property")?.Value == "Focusable");
+        Assert.NotNull(focusableSetter);
+        Assert.Equal("True", focusableSetter!.Attribute("Value")?.Value);
+
+        var toolbarFocusVisual = toolbarStyle.Elements(wpf + "Setter")
+            .FirstOrDefault(s => s.Attribute("Property")?.Value == "FocusVisualStyle");
+        Assert.NotNull(toolbarFocusVisual);
+        Assert.Contains("ExamFocusVisualStyle", toolbarFocusVisual!.Attribute("Value")?.Value ?? string.Empty);
+
+        var zoomReset = examDoc.Descendants(wpf + "Button")
+            .FirstOrDefault(e => e.Attribute(x + "Name")?.Value == "btnZoomReset");
+        Assert.NotNull(zoomReset);
+        Assert.NotEqual("False", zoomReset!.Attribute("Focusable")?.Value);
+        Assert.Contains("ExamFocusVisualStyle", zoomReset.Attribute("FocusVisualStyle")?.Value ?? string.Empty);
+
+        var initErrorExit = examDoc.Descendants(wpf + "Button")
+            .FirstOrDefault(e => e.Attribute(x + "Name")?.Value == "btnInitErrorExit");
+        Assert.NotNull(initErrorExit);
+        Assert.Contains("ExamFocusVisualStyle", initErrorExit!.Attribute("FocusVisualStyle")?.Value ?? string.Empty);
+
+        // UserControl overlays must also cycle Tab navigation, keep FocusScope, and apply ExamFocusVisualStyle
+        var overlayChecks = new (string Path, string ButtonName)[]
+        {
+            ("src/ExamBro.Exam/Views/LockScreen.xaml", "btnUnlock"),
+            ("src/ExamBro.Exam/Views/WarningOverlay.xaml", "btnDismiss"),
+            ("src/ExamBro.Exam/Views/CompletionOverlay.xaml", "btnExitNow")
+        };
+
+        foreach (var (path, buttonName) in overlayChecks)
+        {
+            var doc = LoadRepoXml(path);
+            Assert.Equal("Cycle", doc.Root?.Attribute("KeyboardNavigation.TabNavigation")?.Value);
+            Assert.Equal("True", doc.Root?.Attribute("FocusManager.IsFocusScope")?.Value);
+
+            var button = doc.Descendants(wpf + "Button")
+                .FirstOrDefault(e => e.Attribute(x + "Name")?.Value == buttonName);
+            Assert.NotNull(button);
+            Assert.Contains("ExamFocusVisualStyle", button!.Attribute("FocusVisualStyle")?.Value ?? string.Empty);
+        }
+
+        // SyncWebOverlayActive must toggle webView.IsEnabled without disabling topToolbar
+        string codeBehind = File.ReadAllText(Path.Combine(FindRepoRoot(), "src", "ExamBro.Exam", "Views", "ExamWindow.xaml.cs"));
+        var syncMethodMatch = Regex.Match(
+            codeBehind,
+            @"private\s+void\s+SyncWebOverlayActive\s*\(\s*\)\s*\{[\s\S]*?\n\s{4}\}");
+        Assert.True(syncMethodMatch.Success, "SyncWebOverlayActive() method not found in ExamWindow.xaml.cs.");
+        string syncBodyCode = Regex.Replace(syncMethodMatch.Value, @"(?m)^\s*//.*$", string.Empty);
+        Assert.Contains("webView.IsEnabled = !isOverlayActive;", syncBodyCode);
+        Assert.DoesNotContain("topToolbar.IsEnabled", syncBodyCode);
+        Assert.DoesNotContain("topToolbar.Visibility", syncBodyCode);
+    }
+
+    [Fact]
+    public void SetupWizardAndDialogs_EnforceAccessibleNamesLiveRegionsAndContrast()
+    {
+        XNamespace wpf = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+        var wizardDoc = LoadRepoXml("src/ExamBro.Config/Views/SetupWizardDialog.xaml");
+
+        var startUrlBox = wizardDoc.Descendants(wpf + "TextBox")
+            .FirstOrDefault(e => e.Attribute(x + "Name")?.Value == "TxtStartUrl");
+        Assert.NotNull(startUrlBox);
+        Assert.Equal("Start URL", startUrlBox!.Attribute("AutomationProperties.Name")?.Value);
+
+        var startUrlLabel = wizardDoc.Descendants(wpf + "Label")
+            .FirstOrDefault(e => (e.Attribute("Target")?.Value ?? string.Empty).Contains("ElementName=TxtStartUrl"));
+        Assert.NotNull(startUrlLabel);
+
+        foreach (string errName in new[] { "TxtAdminError", "TxtProctorError", "TxtUrlError" })
+        {
+            var errText = wizardDoc.Descendants(wpf + "TextBlock")
+                .FirstOrDefault(e => e.Attribute(x + "Name")?.Value == errName);
+            Assert.NotNull(errText);
+            Assert.Equal("Assertive", errText!.Attribute("AutomationProperties.LiveSetting")?.Value);
+        }
+
+        var headerSubtitle = wizardDoc.Descendants(wpf + "TextBlock")
+            .FirstOrDefault(e => e.Attribute(x + "Name")?.Value == "TxtHeaderSubtitle");
+        Assert.NotNull(headerSubtitle);
+        Assert.Equal("#E2E8F0", headerSubtitle!.Attribute("Foreground")?.Value);
+
+        var changePwdDoc = LoadRepoXml("src/ExamBro.Config/Views/ChangePasswordDialog.xaml");
+        var strengthBar = changePwdDoc.Descendants(wpf + "ProgressBar")
+            .FirstOrDefault(e => e.Attribute(x + "Name")?.Value == "ProgressStrength");
+        Assert.NotNull(strengthBar);
+        Assert.Equal("Kekuatan password", strengthBar!.Attribute("AutomationProperties.Name")?.Value);
+
+        var strengthLabel = changePwdDoc.Descendants(wpf + "TextBlock")
+            .FirstOrDefault(e => e.Attribute(x + "Name")?.Value == "TxtStrengthLabel");
+        Assert.NotNull(strengthLabel);
+        Assert.Equal("Polite", strengthLabel!.Attribute("AutomationProperties.LiveSetting")?.Value);
+
+        var configAppDoc = LoadRepoXml("src/ExamBro.Config/App.xaml");
+        var secondaryBrush = configAppDoc.Descendants(wpf + "SolidColorBrush")
+            .FirstOrDefault(e => e.Attribute(x + "Key")?.Value == "SecondaryTextBrush");
+        var successBrush = configAppDoc.Descendants(wpf + "SolidColorBrush")
+            .FirstOrDefault(e => e.Attribute(x + "Key")?.Value == "SuccessBrush");
+        Assert.NotNull(secondaryBrush);
+        Assert.NotNull(successBrush);
+        Assert.Equal("#595959", secondaryBrush!.Attribute("Color")?.Value);
+        Assert.Equal("#1B5E20", successBrush!.Attribute("Color")?.Value);
+    }
+
+    [Fact]
+    public void PasswordRevealHelper_PreservesKeyboardToggleFocusAndFieldLabels()
+    {
+        string helperPath = Path.Combine(FindRepoRoot(), "src", "ExamBro.Exam", "Helpers", "PasswordRevealHelper.cs");
+        Assert.True(File.Exists(helperPath), $"PasswordRevealHelper not found at {helperPath}");
+
+        string source = File.ReadAllText(helperPath);
+        Assert.Contains("PreviewMouseLeftButtonDown", source);
+        Assert.Contains("PreviewTouchDown", source);
+        Assert.Contains("_toggleButton.IsKeyboardFocused", source);
+        Assert.Contains("string? fieldLabel = null", source);
+        Assert.Contains("AutomationProperties.GetName(_passwordBox)", source);
+        Assert.Contains("AutomationProperties.SetName(_toggleButton", source);
+        Assert.Contains("_toggleButton.ToolTip =", source);
+
+        // Multi-field password dialogs must assign distinct AutomationProperties.Name values per PasswordBox
+        XNamespace wpf = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+        string[] multiFieldDialogs =
+        {
+            "src/ExamBro.Config/Views/PasswordPromptDialog.xaml",
+            "src/ExamBro.Config/Views/ChangePasswordDialog.xaml",
+            "src/ExamBro.Config/Views/SetupWizardDialog.xaml"
+        };
+
+        foreach (string dialogPath in multiFieldDialogs)
+        {
+            var doc = LoadRepoXml(dialogPath);
+            var names = doc.Descendants(wpf + "PasswordBox")
+                .Select(e => e.Attribute("AutomationProperties.Name")?.Value?.Trim())
+                .ToList();
+
+            Assert.True(names.Count >= 2, $"Expected multiple PasswordBox elements in {dialogPath}.");
+            Assert.All(names, n => Assert.False(string.IsNullOrWhiteSpace(n)));
+            Assert.Equal(names.Count, names.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        }
     }
 }

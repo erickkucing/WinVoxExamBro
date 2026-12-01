@@ -5,7 +5,9 @@
              HorizontalAlignment="Stretch"
              VerticalAlignment="Stretch"
              UseLayoutRounding="True"
-             SnapsToDevicePixels="True">
+             SnapsToDevicePixels="True"
+             KeyboardNavigation.TabNavigation="Cycle"
+             FocusManager.IsFocusScope="True">
     <Grid>
         <Border Width="480"
                 Background="#FFFFFF"
@@ -20,7 +22,11 @@
             </Border.Effect>
             <StackPanel HorizontalAlignment="Center">
                 <Border Width="64" Height="64" CornerRadius="32" Background="#FFF3E0" Margin="0,0,0,16" HorizontalAlignment="Center">
-                    <TextBlock Text="⚠" FontSize="36" Foreground="#C2410C" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    <Canvas Width="32" Height="32" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Path Stroke="#C2410C" StrokeThickness="2.5" StrokeLineJoin="Round" Data="M 16,4 L 29,27 L 3,27 Z"/>
+                        <Path Stroke="#C2410C" StrokeThickness="2.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M 16,12.5 L 16,19.5"/>
+                        <Ellipse Canvas.Left="14.5" Canvas.Top="22" Width="3" Height="3" Fill="#C2410C"/>
+                    </Canvas>
                 </Border>
                 <TextBlock Text="PERINGATAN PELANGGARAN"
                            FontSize="20"
@@ -52,13 +58,12 @@
                         FontWeight="SemiBold"
                         BorderThickness="0"
                         Cursor="Hand"
+                        FocusVisualStyle="{StaticResource ExamFocusVisualStyle}"
                         Click="BtnDismiss_Click">
                     <Button.Template>
                         <ControlTemplate TargetType="Button">
                             <Border x:Name="btnBorder"
                                     Background="{TemplateBinding Background}"
-                                    BorderBrush="Transparent"
-                                    BorderThickness="2"
                                     CornerRadius="8">
                                 <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                             </Border>
@@ -68,9 +73,6 @@
                                 </Trigger>
                                 <Trigger Property="IsPressed" Value="True">
                                     <Setter TargetName="btnBorder" Property="Background" Value="#7C2D12"/>
-                                </Trigger>
-                                <Trigger Property="IsKeyboardFocused" Value="True">
-                                    <Setter TargetName="btnBorder" Property="BorderBrush" Value="#FDE68A"/>
                                 </Trigger>
                             </ControlTemplate.Triggers>
                         </ControlTemplate>

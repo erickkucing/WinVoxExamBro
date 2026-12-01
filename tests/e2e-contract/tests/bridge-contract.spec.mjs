@@ -5,7 +5,40 @@ import { test, expect } from '@playwright/test';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const bridgePath = path.resolve(__dirname, '../../../src/ExamBro.Exam/Resources/cbt-bridge.js');
+const hideNativeRevealPath = path.resolve(
+  __dirname,
+  '../../../src/ExamBro.Core/Resources/hide-native-password-reveal.js'
+);
 const bridgeSource = fs.readFileSync(bridgePath, 'utf8');
+const hideNativeRevealSource = fs.existsSync(hideNativeRevealPath)
+  ? fs.readFileSync(hideNativeRevealPath, 'utf8')
+  : null;
+
+function assertSeparatedMsRevealAndClearRules(cssText) {
+  const withoutLineComments = cssText.replace(/^\s*\/\/.*$/gm, '');
+  const ruleRegex = /((?:[^;{}\r\n]|,\s*\r?\n)*::-ms-(?:reveal|clear)[^;{}\r\n]*)\{([^{}]*)\}/gi;
+  let hasSeparateReveal = false;
+  let hasSeparateClear = false;
+  let match;
+
+  while ((match = ruleRegex.exec(withoutLineComments)) !== null) {
+    const selector = match[1];
+    const body = match[2];
+    const hasReveal = /::-ms-reveal/i.test(selector);
+    const hasClear = /::-ms-clear/i.test(selector);
+
+    expect(hasReveal && hasClear, `Comma-joined selector hazard: ${selector.trim()}`).toBe(false);
+    if (!/display\s*:\s*none\s*!important/i.test(body)) {
+      continue;
+    }
+
+    if (hasReveal) hasSeparateReveal = true;
+    if (hasClear) hasSeparateClear = true;
+  }
+
+  expect(hasSeparateReveal, 'Missing separate ::-ms-reveal { display: none !important } rule').toBe(true);
+  expect(hasSeparateClear, 'Missing separate ::-ms-clear { display: none !important } rule').toBe(true);
+}
 
 test.describe('WinVoxExamBro cbt-bridge.js contract', () => {
   test.beforeEach(async ({ page, request }) => {
@@ -13,6 +46,34 @@ test.describe('WinVoxExamBro cbt-bridge.js contract', () => {
 
     await page.addInitScript(() => {
       window.__postedMessages = [];
+      window.__capturedSheetCss = [];
+      if (typeof CSSStyleSheet !== 'undefined') {
+        const origReplaceSync = CSSStyleSheet.prototype.replaceSync;
+        if (typeof origReplaceSync === 'function') {
+          CSSStyleSheet.prototype.replaceSync = function (text) {
+            const res = origReplaceSync.apply(this, arguments);
+            window.__capturedSheetCss.push(String(text));
+            return res;
+          };
+        }
+        const origReplace = CSSStyleSheet.prototype.replace;
+        if (typeof origReplace === 'function') {
+          CSSStyleSheet.prototype.replace = function (text) {
+            return origReplace.apply(this, arguments).then((sheet) => {
+              window.__capturedSheetCss.push(String(text));
+              return sheet;
+            });
+          };
+        }
+        const origInsertRule = CSSStyleSheet.prototype.insertRule;
+        if (typeof origInsertRule === 'function') {
+          CSSStyleSheet.prototype.insertRule = function (rule) {
+            const res = origInsertRule.apply(this, arguments);
+            window.__capturedSheetCss.push(String(rule));
+            return res;
+          };
+        }
+      }
       window.chrome = {
         webview: {
           postMessage: (raw) => {
@@ -21,6 +82,9 @@ test.describe('WinVoxExamBro cbt-bridge.js contract', () => {
         }
       };
     });
+    if (hideNativeRevealSource) {
+      await page.addInitScript({ content: hideNativeRevealSource });
+    }
     await page.addInitScript({ content: bridgeSource });
   });
 
@@ -268,5 +332,161 @@ test.describe('WinVoxExamBro cbt-bridge.js contract', () => {
       expect(Math.abs(phys.w - baseWidth)).toBeLessThanOrEqual(2);
       expect(Math.abs(phys.h - baseHeight)).toBeLessThanOrEqual(2);
     }
+  });
+
+  test('/login injects separated ::-ms-reveal/::-ms-clear suppression idempotently across edge cases', async ({
+    page,
+    context
+  }) => {
+    expect(
+      fs.existsSync(hideNativeRevealPath),
+      `Missing shared suppression script at ${hideNativeRevealPath}`
+    ).toBe(true);
+
+    const scriptSource = fs.readFileSync(hideNativeRevealPath, 'utf8');
+    const pageErrors = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/login');
+
+    const readSuppressionState = () =>
+      page.evaluate(() => {
+        const styleEls = Array.from(document.querySelectorAll('#exambro-hide-native-password-reveal'));
+        return {
+          styleCount: styleEls.length,
+          styleTexts: styleEls.map((el) => el.textContent || ''),
+          adoptedSheetCount: document.adoptedStyleSheets ? document.adoptedStyleSheets.length : 0,
+          capturedSheetCss: Array.isArray(window.__capturedSheetCss) ? [...window.__capturedSheetCss] : []
+        };
+      });
+
+    const initial = await readSuppressionState();
+    expect(pageErrors).toEqual([]);
+    expect(
+      initial.styleCount > 0 || (initial.adoptedSheetCount > 0 && initial.capturedSheetCss.length > 0),
+      'Expected either <style id="exambro-hide-native-password-reveal"> or document.adoptedStyleSheets injection'
+    ).toBe(true);
+
+    if (initial.styleCount > 0) {
+      expect(initial.styleCount).toBe(1);
+      assertSeparatedMsRevealAndClearRules(initial.styleTexts.join('\n'));
+    }
+    if (initial.adoptedSheetCount > 0 && initial.capturedSheetCss.length > 0) {
+      assertSeparatedMsRevealAndClearRules(initial.capturedSheetCss.join('\n'));
+    }
+
+    // Re-running script multiple times and reloading must remain idempotent
+    await page.evaluate((src) => {
+      (0, eval)(src);
+      (0, eval)(src);
+    }, scriptSource);
+    const afterRerun = await readSuppressionState();
+    expect(afterRerun.styleCount).toBe(initial.styleCount);
+    expect(afterRerun.adoptedSheetCount).toBe(initial.adoptedSheetCount);
+
+    await page.reload();
+    const afterReload = await readSuppressionState();
+    expect(afterReload.styleCount).toBeLessThanOrEqual(1);
+    expect(afterReload.adoptedSheetCount).toBeLessThanOrEqual(1);
+    expect(pageErrors).toEqual([]);
+
+    // Edge case 1: adoptedStyleSheets unavailable/blocked -> clean <style> fallback without throwing
+    const fallbackPage = await context.newPage();
+    const fallbackErrors = [];
+    fallbackPage.on('pageerror', (err) => fallbackErrors.push(err.message));
+    try {
+      await fallbackPage.addInitScript(() => {
+        Object.defineProperty(Document.prototype, 'adoptedStyleSheets', {
+          configurable: true,
+          get() {
+            throw new Error('adoptedStyleSheets blocked');
+          },
+          set() {
+            throw new Error('adoptedStyleSheets blocked');
+          }
+        });
+      });
+      await fallbackPage.addInitScript({ content: scriptSource });
+      await fallbackPage.goto('/login');
+
+      const fallbackState = await fallbackPage.evaluate((src) => {
+        (0, eval)(src);
+        const els = Array.from(document.querySelectorAll('#exambro-hide-native-password-reveal'));
+        return { count: els.length, css: els.map((e) => e.textContent || '').join('\n') };
+      }, scriptSource);
+
+      expect(fallbackErrors).toEqual([]);
+      expect(fallbackState.count).toBe(1);
+      assertSeparatedMsRevealAndClearRules(fallbackState.css);
+    } finally {
+      await fallbackPage.close();
+    }
+
+    // Edge case 2: missing <head> and strict CSP style-src 'self' never throw uncaught errors
+    const strictPage = await context.newPage();
+    const strictErrors = [];
+    strictPage.on('pageerror', (err) => strictErrors.push(err.message));
+    try {
+      await strictPage.goto('about:blank');
+      await strictPage.evaluate((src) => {
+        document.head?.remove();
+        (0, eval)(src);
+        (0, eval)(src);
+      }, scriptSource);
+
+      await strictPage.addInitScript({ content: scriptSource });
+      await strictPage.goto('/login?csp=strict');
+      expect(strictErrors).toEqual([]);
+    } finally {
+      await strictPage.close();
+    }
+  });
+
+  test('/login renders single accessible password toggle button with >=44x44 hit box', async ({ page }) => {
+    await page.goto('/login');
+
+    const allToggles = page.locator('[data-password-toggle]');
+    const pwdToggle = page.locator('[data-password-toggle="password"]');
+
+    await expect(allToggles).toHaveCount(1);
+    await expect(pwdToggle).toHaveCount(1);
+    await expect(pwdToggle).toHaveAttribute('aria-pressed', 'false');
+    await expect(pwdToggle).toHaveAttribute('aria-controls', 'password');
+
+    const ariaLabel = await pwdToggle.getAttribute('aria-label');
+    expect(ariaLabel?.trim().length).toBeGreaterThan(0);
+
+    const box = await pwdToggle.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box.width).toBeGreaterThanOrEqual(44);
+    expect(box.height).toBeGreaterThanOrEqual(44);
+  });
+
+  test('/login keyboard Tab, Space, and Enter toggle password visibility cleanly', async ({ page }) => {
+    await page.goto('/login');
+
+    const username = page.locator('#username');
+    const password = page.locator('#password');
+    const toggle = page.locator('[data-password-toggle="password"]');
+
+    await username.focus();
+    await page.keyboard.press('Tab');
+    await expect(password).toBeFocused();
+
+    await page.keyboard.type('RahasiaUjian2026');
+    await expect(password).toHaveValue('RahasiaUjian2026');
+    await expect(password).toHaveAttribute('type', 'password');
+
+    await page.keyboard.press('Tab');
+    await expect(toggle).toBeFocused();
+
+    await page.keyboard.press('Space');
+    await expect(password).toHaveAttribute('type', 'text');
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    await expect(password).toHaveValue('RahasiaUjian2026');
+
+    await page.keyboard.press('Enter');
+    await expect(password).toHaveAttribute('type', 'password');
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false');
   });
 });

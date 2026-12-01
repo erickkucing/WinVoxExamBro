@@ -3,7 +3,9 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              Background="#0A0E14"
              HorizontalAlignment="Stretch"
-             VerticalAlignment="Stretch">
+             VerticalAlignment="Stretch"
+             KeyboardNavigation.TabNavigation="Cycle"
+             FocusManager.IsFocusScope="True">
     <Grid>
         <Border Width="520"
                 Background="#161B22"
@@ -18,7 +20,12 @@
             </Border.Effect>
             <StackPanel HorizontalAlignment="Center">
                 <Border Width="72" Height="72" CornerRadius="36" Background="#2C0B0E" Margin="0,0,0,18" HorizontalAlignment="Center">
-                    <TextBlock Text="🔒" FontSize="38" Foreground="#FF5252" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    <Canvas Width="32" Height="32" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Path Stroke="#FF5252" StrokeThickness="2.8" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M 9.5,14 V 9.5 A 6.5,6.5 0 0 1 22.5,9.5 V 14"/>
+                        <Rectangle Canvas.Left="5.5" Canvas.Top="14" Width="21" Height="15" RadiusX="3" RadiusY="3" Fill="#FF5252"/>
+                        <Ellipse Canvas.Left="14" Canvas.Top="19" Width="4" Height="4" Fill="#2C0B0E"/>
+                        <Rectangle Canvas.Left="15.1" Canvas.Top="22" Width="1.8" Height="3.5" Fill="#2C0B0E"/>
+                    </Canvas>
                 </Border>
                 <TextBlock Text="UJIAN TERKUNCI"
                            FontSize="24"

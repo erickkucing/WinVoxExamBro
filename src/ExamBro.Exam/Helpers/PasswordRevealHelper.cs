@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
@@ -18,25 +19,38 @@ public sealed class PasswordRevealBinding
     private readonly ToggleButton _toggleButton;
     private readonly Action? _onInputChanged;
     private readonly Action? _onEnterPressed;
+    private readonly string? _fieldLabel;
     private bool _isSyncing;
+    private bool _isResetting;
+    private bool _activatedByPointer;
 
     private PasswordRevealBinding(
         PasswordBox passwordBox,
         TextBox revealTextBox,
         ToggleButton toggleButton,
         Action? onInputChanged,
-        Action? onEnterPressed)
+        Action? onEnterPressed,
+        string? fieldLabel)
     {
         _passwordBox = passwordBox;
         _revealTextBox = revealTextBox;
         _toggleButton = toggleButton;
         _onInputChanged = onInputChanged;
         _onEnterPressed = onEnterPressed;
+        _fieldLabel = string.IsNullOrWhiteSpace(fieldLabel)
+            ? AutomationProperties.GetName(_passwordBox)?.Trim()
+            : fieldLabel.Trim();
 
         _passwordBox.PasswordChanged += OnPasswordChanged;
         _revealTextBox.TextChanged += OnRevealTextChanged;
         _passwordBox.KeyDown += OnKeyDown;
         _revealTextBox.KeyDown += OnKeyDown;
+        _toggleButton.PreviewMouseLeftButtonDown += OnTogglePreviewMouseLeftButtonDown;
+        _toggleButton.PreviewMouseLeftButtonUp += OnTogglePreviewMouseLeftButtonUp;
+        _toggleButton.PreviewTouchDown += OnTogglePreviewTouchDown;
+        _toggleButton.PreviewTouchUp += OnTogglePreviewTouchUp;
+        _toggleButton.PreviewKeyDown += OnTogglePreviewKeyDown;
+        _toggleButton.LostKeyboardFocus += OnToggleLostKeyboardFocus;
         _toggleButton.Checked += OnToggleChecked;
         _toggleButton.Unchecked += OnToggleUnchecked;
 
@@ -48,9 +62,10 @@ public sealed class PasswordRevealBinding
         TextBox revealTextBox,
         ToggleButton toggleButton,
         Action? onInputChanged = null,
-        Action? onEnterPressed = null)
+        Action? onEnterPressed = null,
+        string? fieldLabel = null)
     {
-        return new PasswordRevealBinding(passwordBox, revealTextBox, toggleButton, onInputChanged, onEnterPressed);
+        return new PasswordRevealBinding(passwordBox, revealTextBox, toggleButton, onInputChanged, onEnterPressed, fieldLabel);
     }
 
     public string GetPassword() =>
@@ -72,18 +87,26 @@ public sealed class PasswordRevealBinding
 
     public void Reset()
     {
-        if (_toggleButton.IsChecked == true)
+        _isResetting = true;
+        try
         {
-            _toggleButton.IsChecked = false;
-        }
-        else
-        {
-            _revealTextBox.Visibility = Visibility.Collapsed;
-            _passwordBox.Visibility = Visibility.Visible;
-            UpdateToggleAccessibility(revealed: false);
-        }
+            if (_toggleButton.IsChecked == true)
+            {
+                _toggleButton.IsChecked = false;
+            }
+            else
+            {
+                _revealTextBox.Visibility = Visibility.Collapsed;
+                _passwordBox.Visibility = Visibility.Visible;
+                UpdateToggleAccessibility(revealed: false);
+            }
 
-        Clear();
+            Clear();
+        }
+        finally
+        {
+            _isResetting = false;
+        }
     }
 
     public void SetEnabled(bool enabled)
@@ -157,8 +180,35 @@ public sealed class PasswordRevealBinding
         }
     }
 
+    private void OnTogglePreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e) => _activatedByPointer = true;
+
+    private void OnTogglePreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e) => SchedulePointerFlagClear();
+
+    private void OnTogglePreviewTouchDown(object? sender, TouchEventArgs e) => _activatedByPointer = true;
+
+    private void OnTogglePreviewTouchUp(object? sender, TouchEventArgs e) => SchedulePointerFlagClear();
+
+    private void OnTogglePreviewKeyDown(object sender, KeyEventArgs e) => _activatedByPointer = false;
+
+    private void OnToggleLostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) => _activatedByPointer = false;
+
+    private void SchedulePointerFlagClear()
+    {
+        _toggleButton.Dispatcher.BeginInvoke(DispatcherPriority.Input, () => _activatedByPointer = false);
+    }
+
+    private bool ConsumeShouldRefocusInput()
+    {
+        bool activatedByPointer = _activatedByPointer;
+        _activatedByPointer = false;
+        // Preserve toggle focus on Space/Enter so repeated key presses toggle instead of typing into the reveal box.
+        return !_isResetting && (activatedByPointer || !_toggleButton.IsKeyboardFocused);
+    }
+
     private void OnToggleChecked(object sender, RoutedEventArgs e)
     {
+        bool shouldRefocusInput = ConsumeShouldRefocusInput();
+
         _isSyncing = true;
         try
         {
@@ -173,15 +223,20 @@ public sealed class PasswordRevealBinding
         _revealTextBox.Visibility = Visibility.Visible;
         UpdateToggleAccessibility(revealed: true);
 
-        _revealTextBox.Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+        if (shouldRefocusInput)
         {
-            _revealTextBox.CaretIndex = _revealTextBox.Text.Length;
-            FocusElement(_revealTextBox);
-        });
+            _revealTextBox.Dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+            {
+                _revealTextBox.CaretIndex = _revealTextBox.Text.Length;
+                FocusElement(_revealTextBox);
+            });
+        }
     }
 
     private void OnToggleUnchecked(object sender, RoutedEventArgs e)
     {
+        bool shouldRefocusInput = ConsumeShouldRefocusInput();
+
         _isSyncing = true;
         try
         {
@@ -197,14 +252,24 @@ public sealed class PasswordRevealBinding
         _passwordBox.Visibility = Visibility.Visible;
         UpdateToggleAccessibility(revealed: false);
 
-        _passwordBox.Dispatcher.BeginInvoke(DispatcherPriority.Input, () => FocusElement(_passwordBox));
+        if (shouldRefocusInput)
+        {
+            _passwordBox.Dispatcher.BeginInvoke(DispatcherPriority.Input, () => FocusElement(_passwordBox));
+        }
     }
 
     private void UpdateToggleAccessibility(bool revealed)
     {
-        string label = revealed ? "Sembunyikan kata sandi" : "Tampilkan kata sandi";
+        string? effectiveLabel = string.IsNullOrWhiteSpace(_fieldLabel)
+            ? AutomationProperties.GetName(_passwordBox)?.Trim()
+            : _fieldLabel;
+        string action = revealed ? "Sembunyikan" : "Tampilkan";
+        string label = string.IsNullOrWhiteSpace(effectiveLabel)
+            ? $"{action} kata sandi"
+            : $"{action} {effectiveLabel}";
+
         _toggleButton.ToolTip = label;
-        System.Windows.Automation.AutomationProperties.SetName(_toggleButton, label);
+        AutomationProperties.SetName(_toggleButton, label);
     }
 
     private static void FocusElement(IInputElement element)
