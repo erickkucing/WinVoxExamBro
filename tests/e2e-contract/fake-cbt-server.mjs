@@ -255,6 +255,154 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'GET' && url.pathname.startsWith('/exam/essay-workspace/')) {
+    const sessionUuid = url.pathname.split('/').pop();
+    const features = JSON.stringify({
+      enforce_fullscreen: '1',
+      detect_split_screen: '1',
+      detect_multi_monitor: '1',
+      detect_tab_switch: '1',
+      detect_window_blur: '1',
+      block_devtools: '1',
+      block_context_menu: '1',
+      block_clipboard: '1',
+      block_text_selection: '1'
+    });
+    const html = `<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <title>CBT Essay Workspace Contract Mock</title>
+  <style>.hidden { display: none; }</style>
+</head>
+<body>
+  <div id="cbt-anti-cheat-root"
+       data-session-uuid="${sessionUuid}"
+       data-max-strikes="3"
+       data-is-exambrowser="0"
+       data-features='${features}'>
+    <div id="anti-cheat-fullscreen-gate" class="flex" style="display:flex">Fullscreen Required</div>
+    <div id="anti-cheat-warning-modal" class="hidden">Warning</div>
+    <div id="anti-cheat-locked-modal" class="hidden">Locked</div>
+    <p id="essay-prompt">Tuliskan jawaban esai pada lembar kertas ujian yang telah disediakan.</p>
+    <textarea id="handwritten-essay-note" rows="4" cols="40"></textarea>
+  </div>
+  <script>
+    (function () {
+      const rootEl = document.getElementById('cbt-anti-cheat-root');
+      const warningModal = document.getElementById('anti-cheat-warning-modal');
+      const lockedModal = document.getElementById('anti-cheat-locked-modal');
+      const rawFeatures = rootEl.getAttribute('data-features');
+      let parsedFeatures = {};
+      try { parsedFeatures = rawFeatures ? JSON.parse(rawFeatures) : {}; } catch (e) {}
+
+      const isFeatureEnabled = (key) => {
+        if (!(key in parsedFeatures)) return true;
+        return parsedFeatures[key] === '1' || parsedFeatures[key] === 1 || parsedFeatures[key] === true;
+      };
+      const isExamBrowserApp = rootEl.getAttribute('data-is-exambrowser') === '1';
+
+      function isTextInputElement(el) {
+        if (!el) return false;
+        if (el.isContentEditable) return true;
+        return el.tagName === 'TEXTAREA' || el.tagName === 'INPUT';
+      }
+
+      window.__essayStrikes = 0;
+
+      function reportViolation(type, metadata) {
+        window.__essayStrikes += 1;
+        if (window.__essayStrikes >= 3) {
+          lockedModal.classList.remove('hidden');
+        } else {
+          warningModal.classList.remove('hidden');
+        }
+        return fetch('/api/exam/sessions/${sessionUuid}/violation', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ violation_type: type, metadata: metadata || {} })
+        });
+      }
+
+      window.__cbtReportViolation = reportViolation;
+      window.__cbtReportSevereViolation = function (reason) {
+        return reportViolation('severe_unpin', { is_severe: false, is_unpin: true, reason: reason || 'Unpin' });
+      };
+
+      document.addEventListener('contextmenu', function (e) {
+        if (!isFeatureEnabled('block_context_menu')) return;
+        if (isTextInputElement(e.target)) return;
+        e.preventDefault();
+        if (!isExamBrowserApp) {
+          reportViolation('context_menu', { reason: 'Klik kanan diblokir' });
+        }
+        return false;
+      });
+
+      document.addEventListener('visibilitychange', function () {
+        if (!isFeatureEnabled('detect_tab_switch')) return;
+        if (document.hidden) {
+          reportViolation('tab_switch', { duration_seconds: 2 });
+        }
+      });
+
+      window.addEventListener('pagehide', function () {
+        if (!isFeatureEnabled('detect_tab_switch')) return;
+        reportViolation('tab_switch', { reason: 'pagehide' });
+      });
+
+      window.addEventListener('blur', function () {
+        if (!isFeatureEnabled('detect_window_blur') || isExamBrowserApp) return;
+        reportViolation('window_blur', { reason: 'blur' });
+      });
+
+      window.addEventListener('resize', function () {
+        if (!isFeatureEnabled('detect_split_screen')) return;
+        reportViolation('split_screen', { reason: 'resize' });
+      });
+
+      ['copy', 'cut', 'paste'].forEach(function (evName) {
+        document.addEventListener(evName, function (e) {
+          if (!isFeatureEnabled('block_clipboard')) return;
+          e.preventDefault();
+          reportViolation('clipboard_action', { action: evName });
+          return false;
+        });
+      });
+
+      document.addEventListener('keydown', function (e) {
+        if (!isFeatureEnabled('block_devtools')) return;
+        if (
+          e.key === 'F12' ||
+          e.key === 'PrintScreen' ||
+          (e.ctrlKey && e.shiftKey && ['I', 'J', 'C', 'i', 'j', 'c'].includes(e.key)) ||
+          (e.ctrlKey && ['u', 'U', 'p', 'P'].includes(e.key))
+        ) {
+          e.preventDefault();
+          if (!isExamBrowserApp) {
+            reportViolation('devtools_open', { shortcut: e.key });
+          }
+          return false;
+        }
+      });
+
+      window.__checkMultiMonitorNow = function () {
+        if (isFeatureEnabled('detect_multi_monitor') && window.screen && window.screen.isExtended) {
+          reportViolation('multi_monitor', { reason: 'isExtended' });
+          return true;
+        }
+        return false;
+      };
+      window.__checkMultiMonitorNow();
+    })();
+  </script>
+</body>
+</html>`;
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(html);
+    return;
+  }
+
   if (req.method === 'POST' && url.pathname.includes('/violation')) {
     const raw = await readBody(req);
     let parsed = raw;

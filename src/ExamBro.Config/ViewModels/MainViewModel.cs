@@ -323,7 +323,7 @@ public partial class MainViewModel : ObservableObject
         {
             (nameof(ViolationEventType.FocusLost), "Kehilangan Fokus Jendela", ViolationAction.Warn, 3, ViolationAction.Lock),
             (nameof(ViolationEventType.BlockedKey), "Penekanan Tombol Terlarang", ViolationAction.Log, 0, ViolationAction.Log),
-            (nameof(ViolationEventType.BlockedProcess), "Aplikasi Terlarang Terdeteksi", ViolationAction.Warn, 1, ViolationAction.Lock),
+            (nameof(ViolationEventType.BlockedProcess), "Aplikasi Terlarang Terdeteksi", ViolationAction.Log, 0, ViolationAction.Log),
             (nameof(ViolationEventType.BlockedUrl), "Akses URL Terlarang", ViolationAction.Log, 0, ViolationAction.Log),
             (nameof(ViolationEventType.MultiMonitor), "Koneksi Multi Monitor", ViolationAction.Warn, 1, ViolationAction.Lock),
             (nameof(ViolationEventType.VirtualMachine), "Lingkungan Mesin Virtual (VM)", ViolationAction.Warn, 0, ViolationAction.Terminate),

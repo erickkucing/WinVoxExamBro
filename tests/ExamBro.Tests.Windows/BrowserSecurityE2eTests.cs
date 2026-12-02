@@ -589,4 +589,80 @@ public sealed class BrowserSecurityE2eTests
             throw;
         }
     }
+
+    [Fact]
+    public async Task E2E17_IdleEssayAndRightClick_DisablesContextMenuAndRecordsZeroViolations()
+    {
+        await using var server = await FakeCbtServer.StartAsync();
+        using var host = new ExamAppHost(preferDebug: true);
+
+        var cfg = ExamAppHost.CreateE2eConfig($"{server.BaseUrl}/exam/essay-workspace/e2e-17", kioskMode: false, devSafeAllowedInRelease: true);
+        host.Configure(embeddedConfig: cfg);
+
+        try
+        {
+            host.Launch(devSafe: true, enableCdp: true);
+            await WaitForRequestAsync(server, "/exam/essay-workspace/e2e-17", TimeSpan.FromSeconds(25));
+
+            await using var cdp = await CdpClient.ConnectAsync(host.CdpPort!.Value, TimeSpan.FromSeconds(20));
+
+            var checkRes = await cdp.EvaluateAsync("""
+                (async function () {
+                  var bodyEv = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
+                  document.body.dispatchEvent(bodyEv);
+
+                  var note = document.getElementById('handwritten-essay-note');
+                  var noteEv = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
+                  note.dispatchEvent(noteEv);
+
+                  document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+                  window.dispatchEvent(new Event('blur', { bubbles: false }));
+
+                  var ctxRes = await fetch('/api/exam/sessions/e2e-17/violation', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ violation_type: 'context_menu' })
+                  });
+                  var ctxJson = await ctxRes.json();
+
+                  var clipRes = await fetch('/api/exam/sessions/e2e-17/violation', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ violation_type: 'clipboard_action' })
+                  });
+                  var clipJson = await clipRes.json();
+
+                  return JSON.stringify({
+                    bodyPrevented: bodyEv.defaultPrevented,
+                    notePrevented: noteEv.defaultPrevented,
+                    hidden: document.hidden,
+                    visibilityState: document.visibilityState,
+                    isExtended: Boolean(window.screen && window.screen.isExtended),
+                    ctxAction: ctxJson.action,
+                    clipAction: clipJson.action
+                  });
+                })()
+                """);
+
+            string? checkJson = UnwrapCdpString(checkRes);
+            Assert.False(string.IsNullOrWhiteSpace(checkJson), "Failed to inspect essay workspace via CDP.");
+
+            using var doc = JsonDocument.Parse(checkJson!);
+            var root = doc.RootElement;
+            Assert.True(root.GetProperty("bodyPrevented").GetBoolean());
+            Assert.True(root.GetProperty("notePrevented").GetBoolean());
+            Assert.False(root.GetProperty("hidden").GetBoolean());
+            Assert.Equal("visible", root.GetProperty("visibilityState").GetString());
+            Assert.False(root.GetProperty("isExtended").GetBoolean());
+            Assert.Equal("ignored", root.GetProperty("ctxAction").GetString());
+            Assert.Equal("ignored", root.GetProperty("clipAction").GetString());
+
+            Assert.Empty(server.RecordedViolations);
+        }
+        catch
+        {
+            ExamAppHost.CaptureFailureScreenshot("E2E17_IdleEssayAndRightClick");
+            throw;
+        }
+    }
 }

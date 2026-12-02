@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Threading;
 using ExamBro.Core.Models;
+using ExamBro.Core.Security;
 using Serilog;
 
 namespace ExamBro.Exam.Services;
@@ -10,7 +11,8 @@ namespace ExamBro.Exam.Services;
 /// Service responsible for scanning active processes every second.
 /// Compares running processes against the configured blacklist, kills offending processes
 /// if configured, and triggers security violation events.
-/// Excludes legitimate child processes (such as WebView2 renderer processes created by ExamBro).
+/// Excludes legitimate child processes (such as WebView2 renderer processes created by ExamBro)
+/// and headless/cloaked Windows idle-maintenance background tasks.
 /// </summary>
 public class ProcessMonitorService : IDisposable
 {
@@ -22,13 +24,10 @@ public class ProcessMonitorService : IDisposable
     private readonly int _currentPid;
     private readonly int _currentSessionId;
     private readonly object _timerLock = new();
+    private readonly object _notificationLock = new();
+    private readonly Dictionary<int, long> _lastNotifiedByPid = new();
     private int _isScanning;
     private volatile bool _disposed;
-
-    private static readonly HashSet<string> BackgroundSafeWindowsTools = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "cmd", "powershell", "pwsh", "wt", "taskmgr", "regedit", "mmc", "conhost", "wscript", "cscript"
-    };
 
     public event Action<string, int>? BlockedProcessDetected;
 
@@ -41,6 +40,24 @@ public class ProcessMonitorService : IDisposable
     [DllImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, uint dwAttribute, out int pvAttribute, uint cbAttribute);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    private const uint DWMWA_CLOAKED = 14;
 
     /// <summary>
     /// Takes a snapshot of the specified processes, as well as the heaps, modules, and threads used by these processes.
@@ -103,7 +120,7 @@ public class ProcessMonitorService : IDisposable
         }
 
         _blacklist = new HashSet<string>(
-            config.Security.ProcessBlacklist.Select(NormalizeProcessName),
+            config.Security.ProcessBlacklist.Select(KioskAntiCheatPolicy.NormalizeProcessName),
             StringComparer.OrdinalIgnoreCase);
 
         _timer = new Timer(OnTimerTick, null, Timeout.Infinite, Timeout.Infinite);
@@ -180,20 +197,13 @@ public class ProcessMonitorService : IDisposable
         {
             try
             {
-                if (proc.Id == _currentPid) continue;
-                if (childPids.Contains(proc.Id)) continue;
+                bool isDescendantOrSelf = proc.Id == _currentPid || childPids.Contains(proc.Id);
+                if (isDescendantOrSelf) continue;
 
                 string rawName = proc.ProcessName;
-                string procName = NormalizeProcessName(rawName);
+                string procName = KioskAntiCheatPolicy.NormalizeProcessName(rawName);
 
-                // Skip legitimate WebView2 child processes created by this instance
-                if (procName.Equals("msedgewebview2", StringComparison.OrdinalIgnoreCase) &&
-                    childPids.Contains(proc.Id))
-                {
-                    continue;
-                }
-
-                if (IsActiveOffendingProcess(proc, procName))
+                if (IsActiveOffendingProcess(proc, procName, isDescendantOrSelf))
                 {
                     violatingProcesses.Add(rawName);
                 }
@@ -235,20 +245,13 @@ public class ProcessMonitorService : IDisposable
         {
             try
             {
-                if (proc.Id == _currentPid) continue;
-                if (childPids.Contains(proc.Id)) continue;
+                bool isDescendantOrSelf = proc.Id == _currentPid || childPids.Contains(proc.Id);
+                if (isDescendantOrSelf) continue;
 
                 string rawName = proc.ProcessName;
-                string procName = NormalizeProcessName(rawName);
+                string procName = KioskAntiCheatPolicy.NormalizeProcessName(rawName);
 
-                // Skip legitimate WebView2 child processes created by this instance
-                if (procName.Equals("msedgewebview2", StringComparison.OrdinalIgnoreCase) &&
-                    childPids.Contains(proc.Id))
-                {
-                    continue;
-                }
-
-                if (IsActiveOffendingProcess(proc, procName))
+                if (IsActiveOffendingProcess(proc, procName, isDescendantOrSelf))
                 {
                     try
                     {
@@ -275,56 +278,74 @@ public class ProcessMonitorService : IDisposable
         return killedCount;
     }
 
+    private static bool HasVisibleInteractiveWindow(Process proc)
+    {
+        try
+        {
+            IntPtr mainWindow = proc.MainWindowHandle;
+            if (mainWindow == IntPtr.Zero || !IsWindowVisible(mainWindow))
+            {
+                return false;
+            }
+
+            if (DwmGetWindowAttribute(mainWindow, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+            {
+                return false;
+            }
+
+            if (!GetWindowRect(mainWindow, out RECT rc) || rc.Right <= rc.Left || rc.Bottom <= rc.Top)
+            {
+                return false;
+            }
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     /// <summary>
     /// Checks whether a running process is an active offending process that poses a security violation.
-    /// For standard Windows built-in tools (cmd, powershell, taskmgr, etc.), ignores headless
-    /// background tasks that have no interactive window in the current desktop session.
+    /// Ignores headless or DWM-cloaked background tasks without an interactive top-level window in the
+    /// current session, except explicit headless cheat/capture utilities.
     /// </summary>
-    private bool IsActiveOffendingProcess(Process proc, string normalizedName)
+    private bool IsActiveOffendingProcess(Process proc, string normalizedName, bool isDescendantOrSelf)
     {
-        if (!_blacklist.Contains(normalizedName))
+        bool isBlacklisted = _blacklist.Contains(normalizedName);
+        if (!isBlacklisted || isDescendantOrSelf)
         {
             return false;
         }
 
+        int processSessionId = _currentSessionId;
+        bool hasVisibleWindow = false;
+
         if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
         {
-            // Check session ID: ignore services or other user sessions
-            if (_currentSessionId >= 0)
+            try
             {
-                try
-                {
-                    if (proc.SessionId != _currentSessionId)
-                    {
-                        return false;
-                    }
-                }
-                catch
-                {
-                    return false;
-                }
+                processSessionId = proc.SessionId;
+            }
+            catch
+            {
+                return false;
             }
 
-            // Only for background-safe Windows tools (cmd, powershell, etc.), ignore headless background tasks.
-            // Prohibited tools such as DisplaySwitch, snippingtool, cheat tools, etc., are always violations regardless of MainWindowHandle.
-            if (BackgroundSafeWindowsTools.Contains(normalizedName))
+            if (KioskAntiCheatPolicy.RequiresVisibleWindowForOffense(normalizedName))
             {
-                try
-                {
-                    IntPtr mainWindow = proc.MainWindowHandle;
-                    if (mainWindow == IntPtr.Zero || !IsWindowVisible(mainWindow))
-                    {
-                        return false;
-                    }
-                }
-                catch
-                {
-                    return false;
-                }
+                hasVisibleWindow = HasVisibleInteractiveWindow(proc);
             }
         }
 
-        return true;
+        return KioskAntiCheatPolicy.ShouldTreatProcessAsOffending(
+            isBlacklisted,
+            _currentSessionId,
+            processSessionId,
+            isDescendantOrSelf,
+            normalizedName,
+            hasVisibleWindow);
     }
 
     private void ScanProcesses()
@@ -333,6 +354,7 @@ public class ProcessMonitorService : IDisposable
         try
         {
             var childPids = GetDescendantPids(_currentPid);
+            var livePids = new HashSet<int>();
             Process[] processes = Process.GetProcesses();
 
             foreach (var proc in processes)
@@ -341,19 +363,15 @@ public class ProcessMonitorService : IDisposable
                 {
                     if (_disposed) continue;
                     int pid = proc.Id;
-                    if (pid == _currentPid) continue;
+                    livePids.Add(pid);
+
+                    bool isDescendantOrSelf = pid == _currentPid || childPids.Contains(pid);
+                    if (isDescendantOrSelf) continue;
 
                     string rawName = proc.ProcessName;
-                    string normalized = NormalizeProcessName(rawName);
+                    string normalized = KioskAntiCheatPolicy.NormalizeProcessName(rawName);
 
-                    // Skip legitimate WebView2 child processes created by this instance
-                    if (normalized.Equals("msedgewebview2", StringComparison.OrdinalIgnoreCase) &&
-                        childPids.Contains(pid))
-                    {
-                        continue;
-                    }
-
-                    if (IsActiveOffendingProcess(proc, normalized))
+                    if (IsActiveOffendingProcess(proc, normalized, isDescendantOrSelf))
                     {
                         Log.Warning("Blacklisted process detected: {ProcessName} (PID: {Pid})", rawName, pid);
 
@@ -373,7 +391,19 @@ public class ProcessMonitorService : IDisposable
 
                         if (!_disposed)
                         {
-                            BlockedProcessDetected?.Invoke(rawName, pid);
+                            bool shouldNotify;
+                            lock (_notificationLock)
+                            {
+                                shouldNotify = KioskAntiCheatPolicy.ShouldEmitProcessNotification(
+                                    _lastNotifiedByPid,
+                                    pid,
+                                    Environment.TickCount64);
+                            }
+
+                            if (shouldNotify)
+                            {
+                                BlockedProcessDetected?.Invoke(rawName, pid);
+                            }
                         }
                     }
                 }
@@ -386,21 +416,16 @@ public class ProcessMonitorService : IDisposable
                     proc.Dispose();
                 }
             }
+
+            lock (_notificationLock)
+            {
+                KioskAntiCheatPolicy.PruneExitedPids(_lastNotifiedByPid, livePids);
+            }
         }
         catch (Exception ex)
         {
             Log.Error(ex, "Error occurred during process monitor scan");
         }
-    }
-
-    private static string NormalizeProcessName(string name)
-    {
-        string n = name.Trim();
-        if (n.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-        {
-            n = n[..^4];
-        }
-        return n;
     }
 
     /// <summary>

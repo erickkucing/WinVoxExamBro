@@ -70,9 +70,9 @@ public class KioskStabilityTests
 
         Assert.True(config.Violations.ContainsKey(nameof(ViolationEventType.BlockedProcess)));
         var procRule = config.Violations[nameof(ViolationEventType.BlockedProcess)];
-        Assert.Equal(ViolationAction.Warn, procRule.Action);
-        Assert.Equal(1, procRule.Threshold);
-        Assert.Equal(ViolationAction.Lock, procRule.Escalation);
+        Assert.Equal(ViolationAction.Log, procRule.Action);
+        Assert.Equal(0, procRule.Threshold);
+        Assert.Equal(ViolationAction.Log, procRule.Escalation);
     }
 
     [Fact]

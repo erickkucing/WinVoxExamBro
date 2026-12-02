@@ -140,6 +140,64 @@ public sealed class FakeCbtServer : IAsyncDisposable
             """,
             "text/html"));
 
+        app.MapGet("/exam/essay-workspace/{id}", (string id) => Results.Content(
+            $$"""
+            <!doctype html>
+            <html>
+            <head><meta charset="utf-8"><title>Essay Workspace {{id}}</title></head>
+            <body>
+              <div id="cbt-anti-cheat-root"
+                   data-session-uuid="{{id}}"
+                   data-max-strikes="3"
+                   data-is-exambrowser="0"
+                   data-features='{"enforce_fullscreen":"1","detect_split_screen":"1","detect_multi_monitor":"1","detect_tab_switch":"1","detect_window_blur":"1","block_devtools":"1","block_context_menu":"1","block_clipboard":"1","block_text_selection":"1"}'>
+                <p id="essay-prompt">Tuliskan jawaban esai pada lembar kertas ujian yang telah disediakan.</p>
+                <textarea id="handwritten-essay-note" rows="4" cols="40"></textarea>
+              </div>
+              <script>
+                (function () {
+                  var rootEl = document.getElementById('cbt-anti-cheat-root');
+                  var rawFeatures = rootEl.getAttribute('data-features');
+                  var features = {};
+                  try { features = rawFeatures ? JSON.parse(rawFeatures) : {}; } catch (e) {}
+                  var isFeatureEnabled = function (key) {
+                    if (!(key in features)) return true;
+                    return features[key] === '1' || features[key] === 1 || features[key] === true;
+                  };
+                  var isExamBrowserApp = rootEl.getAttribute('data-is-exambrowser') === '1';
+
+                  window.__cbtReportViolation = function (type, meta) {
+                    return fetch('/api/exam/sessions/{{id}}/violation', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ violation_type: type, metadata: meta || {} })
+                    });
+                  };
+
+                  document.addEventListener('contextmenu', function (e) {
+                    if (!isFeatureEnabled('block_context_menu')) return;
+                    e.preventDefault();
+                    if (!isExamBrowserApp) {
+                      window.__cbtReportViolation('context_menu', { reason: 'Klik kanan diblokir' });
+                    }
+                  });
+                  document.addEventListener('visibilitychange', function () {
+                    if (isFeatureEnabled('detect_tab_switch') && document.hidden) {
+                      window.__cbtReportViolation('tab_switch', { duration_seconds: 2 });
+                    }
+                  });
+                  window.addEventListener('blur', function () {
+                    if (isFeatureEnabled('detect_window_blur') && !isExamBrowserApp) {
+                      window.__cbtReportViolation('window_blur', { reason: 'blur' });
+                    }
+                  });
+                })();
+              </script>
+            </body>
+            </html>
+            """,
+            "text/html"));
+
         app.MapGet("/exam/finished/{id}", (string id) =>
         {
             if (instance != null && instance.ReopenedSessions.ContainsKey(id))

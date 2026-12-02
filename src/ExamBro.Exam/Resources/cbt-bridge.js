@@ -20,62 +20,95 @@
         }, 15000);
     });
 
-    // Multi-layer DOM capture to completely disable F10, Ctrl+C, Ctrl+V, Ctrl+X, Insert, and clipboard operations
-    window.addEventListener('keydown', function(e) {
-        if (e.key === 'F10' || e.keyCode === 121 || (e.keyCode >= 112 && e.keyCode <= 135)) {
-            e.preventDefault();
-            e.stopPropagation();
-            return false;
-        }
-        if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C' || e.key === 'v' || e.key === 'V' || e.key === 'x' || e.key === 'X' || e.keyCode === 67 || e.keyCode === 86 || e.keyCode === 88 || e.keyCode === 45)) {
-            e.preventDefault();
-            e.stopPropagation();
-            return false;
-        }
-        if (e.shiftKey && (e.key === 'Insert' || e.keyCode === 45)) {
-            e.preventDefault();
-            e.stopPropagation();
-            return false;
-        }
-    }, true);
-    window.addEventListener('keyup', function(e) {
-        if (e.key === 'F10' || e.keyCode === 121 || (e.keyCode >= 112 && e.keyCode <= 135)) {
-            e.preventDefault();
-            e.stopPropagation();
-            return false;
-        }
-        if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C' || e.key === 'v' || e.key === 'V' || e.key === 'x' || e.key === 'X' || e.keyCode === 67 || e.keyCode === 86 || e.keyCode === 88 || e.keyCode === 45)) {
-            e.preventDefault();
-            e.stopPropagation();
-            return false;
-        }
-        if (e.shiftKey && (e.key === 'Insert' || e.keyCode === 45)) {
-            e.preventDefault();
-            e.stopPropagation();
-            return false;
-        }
-    }, true);
-    window.addEventListener('copy', function(e) {
+    // Multi-layer DOM capture to preventively disable contextmenu, F10, PrintScreen, DevTools shortcuts, and clipboard operations without logging strikes
+    function stopEventCleanly(e) {
         e.preventDefault();
         e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === 'function') {
+            e.stopImmediatePropagation();
+        }
         return false;
-    }, true);
-    window.addEventListener('cut', function(e) {
-        e.preventDefault();
-        e.stopPropagation();
+    }
+
+    function shouldBlockKeyboardEvent(e) {
+        const key = e.key;
+        const kc = e.keyCode;
+        const hasMod = !!(e.ctrlKey || e.metaKey);
+
+        if (key === 'F10' || kc === 121 || (kc >= 112 && kc <= 135)) return true;
+        if (key === 'ContextMenu' || kc === 93) return true;
+        if (key === 'PrintScreen' || kc === 44) return true;
+
+        if (hasMod && e.shiftKey && (['I', 'i', 'J', 'j', 'C', 'c'].includes(key) || kc === 73 || kc === 74 || kc === 67)) {
+            return true;
+        }
+        if (hasMod && !e.shiftKey && !e.altKey && (['u', 'U', 'p', 'P', 's', 'S'].includes(key) || kc === 85 || kc === 80 || kc === 83)) {
+            return true;
+        }
+        if (hasMod && (['c', 'C', 'v', 'V', 'x', 'X'].includes(key) || kc === 67 || kc === 86 || kc === 88 || kc === 45)) {
+            return true;
+        }
+        if (e.shiftKey && (key === 'Insert' || kc === 45)) {
+            return true;
+        }
         return false;
+    }
+
+    window.addEventListener('contextmenu', stopEventCleanly, true);
+    ['keydown', 'keyup'].forEach(function(evName) {
+        window.addEventListener(evName, function(e) {
+            if (shouldBlockKeyboardEvent(e)) {
+                return stopEventCleanly(e);
+            }
+        }, true);
+    });
+    ['copy', 'cut', 'paste'].forEach(function(evName) {
+        window.addEventListener(evName, stopEventCleanly, true);
+    });
+    window.addEventListener('pagehide', function(e) {
+        if (!window.__cbtSubmitting && !window.__cbtIsReloading && typeof e.stopImmediatePropagation === 'function') {
+            e.stopImmediatePropagation();
+        }
     }, true);
-    window.addEventListener('paste', function(e) {
-        e.preventDefault();
-        e.stopPropagation();
-        return false;
-    }, true);
+
+    try {
+        Object.defineProperty(document, 'hidden', { get: function() { return false; }, configurable: true });
+        Object.defineProperty(document, 'visibilityState', { get: function() { return 'visible'; }, configurable: true });
+    } catch(e) {}
+
+    try {
+        const falseExtended = { get: function() { return false; }, configurable: true };
+        if (window.screen) {
+            Object.defineProperty(window.screen, 'isExtended', falseExtended);
+        }
+        if (typeof Screen !== 'undefined' && Screen.prototype) {
+            Object.defineProperty(Screen.prototype, 'isExtended', falseExtended);
+        }
+    } catch(e) {}
 
     try {
         const origGetAttr = Element.prototype.getAttribute;
         Element.prototype.getAttribute = function(name) {
-            if (name === 'data-is-exambrowser' && this && this.id === 'cbt-anti-cheat-root') {
-                return '1';
+            if (this && this.id === 'cbt-anti-cheat-root') {
+                if (name === 'data-is-exambrowser') {
+                    return '1';
+                }
+                if (name === 'data-features') {
+                    const raw = origGetAttr.apply(this, arguments);
+                    try {
+                        const parsed = raw ? JSON.parse(raw) : {};
+                        parsed.enforce_fullscreen = '0';
+                        parsed.detect_split_screen = '0';
+                        parsed.detect_tab_switch = '0';
+                        parsed.detect_window_blur = '0';
+                        parsed.block_context_menu = '0';
+                        parsed.block_clipboard = '0';
+                        parsed.block_devtools = '0';
+                        return JSON.stringify(parsed);
+                    } catch(e) {
+                        return raw;
+                    }
+                }
             }
             return origGetAttr.apply(this, arguments);
         };
@@ -137,10 +170,12 @@
                     if (init && init.body && typeof init.body === 'string') {
                         const parsed = JSON.parse(init.body);
                         const vt = parsed.violation_type || parsed.type || '';
-                        if (vt === 'copy' || vt === 'paste' || vt === 'cut' || vt === 'clipboard') {
+                        if (vt === 'copy' || vt === 'paste' || vt === 'cut' || vt === 'clipboard' ||
+                            vt === 'clipboard_action' || vt === 'context_menu' || vt === 'devtools_open') {
                             return new Response(JSON.stringify({
                                 action: 'ignored',
-                                message: 'Kombinasi Ctrl+C / Ctrl+V dinonaktifkan tanpa pelanggaran.',
+                                message: 'Aksi diblokir secara preventif tanpa pelanggaran.',
+                                strikes: typeof window.__cbtCurrentStrikes === 'number' ? window.__cbtCurrentStrikes : 0,
                                 is_locked: false
                             }), {
                                 status: 200,

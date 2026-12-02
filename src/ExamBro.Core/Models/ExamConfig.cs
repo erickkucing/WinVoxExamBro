@@ -200,7 +200,7 @@ public class ExamConfig
             [nameof(ViolationEventType.BlockedKey)] = new()
                 { Action = ViolationAction.Log, Threshold = 0, Escalation = ViolationAction.Log },
             [nameof(ViolationEventType.BlockedProcess)] = new()
-                { Action = ViolationAction.Warn, Threshold = 1, Escalation = ViolationAction.Lock },
+                { Action = ViolationAction.Log, Threshold = 0, Escalation = ViolationAction.Log },
             [nameof(ViolationEventType.BlockedUrl)] = new()
                 { Action = ViolationAction.Log, Threshold = 0, Escalation = ViolationAction.Log },
             [nameof(ViolationEventType.MultiMonitor)] = new()

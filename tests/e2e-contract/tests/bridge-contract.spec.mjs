@@ -489,4 +489,152 @@ test.describe('WinVoxExamBro cbt-bridge.js contract', () => {
     await expect(password).toHaveAttribute('type', 'password');
     await expect(toggle).toHaveAttribute('aria-pressed', 'false');
   });
+
+  test('disables right-click contextmenu everywhere including inputs without recording violations', async ({
+    page,
+    request
+  }) => {
+    await page.goto('/exam/essay-workspace/session-essay-ctx');
+
+    const result = await page.evaluate(() => {
+      const dispatchCtx = (el) => {
+        const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 });
+        el.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      };
+
+      const bodyPrevented = dispatchCtx(document.body);
+      const promptPrevented = dispatchCtx(document.getElementById('essay-prompt'));
+      const inputPrevented = dispatchCtx(document.getElementById('handwritten-essay-note'));
+
+      return {
+        bodyPrevented,
+        promptPrevented,
+        inputPrevented,
+        strikes: window.__essayStrikes,
+        warningHidden: document.getElementById('anti-cheat-warning-modal')?.classList.contains('hidden'),
+        lockedHidden: document.getElementById('anti-cheat-locked-modal')?.classList.contains('hidden')
+      };
+    });
+
+    expect(result).toEqual({
+      bodyPrevented: true,
+      promptPrevented: true,
+      inputPrevented: true,
+      strikes: 0,
+      warningHidden: true,
+      lockedHidden: true
+    });
+
+    const serverState = await (await request.get('/_test/state')).json();
+    expect(serverState.violations).toHaveLength(0);
+  });
+
+  test('handwritten essay idle session triggers zero false-positive violations across visibility, blur, resize, and screen.isExtended', async ({
+    page,
+    request
+  }) => {
+    await page.addInitScript(() => {
+      try {
+        Object.defineProperty(Screen.prototype, 'isExtended', {
+          get: () => true,
+          configurable: true
+        });
+      } catch {}
+    });
+
+    // Re-add bridgeScript after Screen override so cbt-bridge.js normalization wins cleanly
+    await page.addInitScript({ content: bridgeSource });
+
+    await page.goto('/exam/essay-workspace/session-essay-idle');
+
+    const result = await page.evaluate(() => {
+      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+      window.dispatchEvent(new Event('pagehide', { bubbles: false }));
+      window.dispatchEvent(new Event('blur', { bubbles: false }));
+      window.dispatchEvent(new Event('resize', { bubbles: false }));
+
+      const note = document.getElementById('handwritten-essay-note');
+      ['copy', 'cut', 'paste'].forEach((type) => {
+        note.dispatchEvent(new Event(type, { bubbles: true, cancelable: true }));
+      });
+
+      const dispatchKey = (key, keyCode, opts = {}) => {
+        const ev = new KeyboardEvent('keydown', { key, keyCode, bubbles: true, cancelable: true, ...opts });
+        note.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      };
+
+      const keysPrevented = {
+        f12: dispatchKey('F12', 123),
+        printScreen: dispatchKey('PrintScreen', 44),
+        contextMenuKey: dispatchKey('ContextMenu', 93),
+        ctrlShiftI: dispatchKey('I', 73, { ctrlKey: true, shiftKey: true }),
+        ctrlU: dispatchKey('u', 85, { ctrlKey: true }),
+        ctrlP: dispatchKey('p', 80, { ctrlKey: true }),
+        ctrlS: dispatchKey('s', 83, { ctrlKey: true })
+      };
+
+      return {
+        hidden: document.hidden,
+        visibilityState: document.visibilityState,
+        isExtended: window.screen.isExtended,
+        multiMonitorTriggered: window.__checkMultiMonitorNow(),
+        strikes: window.__essayStrikes,
+        warningHidden: document.getElementById('anti-cheat-warning-modal')?.classList.contains('hidden'),
+        lockedHidden: document.getElementById('anti-cheat-locked-modal')?.classList.contains('hidden'),
+        keysPrevented
+      };
+    });
+
+    expect(result).toEqual({
+      hidden: false,
+      visibilityState: 'visible',
+      isExtended: false,
+      multiMonitorTriggered: false,
+      strikes: 0,
+      warningHidden: true,
+      lockedHidden: true,
+      keysPrevented: {
+        f12: true,
+        printScreen: true,
+        contextMenuKey: true,
+        ctrlShiftI: true,
+        ctrlU: true,
+        ctrlP: true,
+        ctrlS: true
+      }
+    });
+
+    const serverState = await (await request.get('/_test/state')).json();
+    expect(serverState.violations).toHaveLength(0);
+  });
+
+  test('suppresses context_menu, clipboard_action, and devtools_open in /violation fetch interceptor', async ({
+    page,
+    request
+  }) => {
+    await page.goto('/exam/workspace/session-contract-preventive');
+
+    const responses = await page.evaluate(async () => {
+      const out = [];
+      for (const vt of ['context_menu', 'clipboard_action', 'devtools_open']) {
+        const res = await fetch('/api/exam/sessions/session-contract-preventive/violation', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ violation_type: vt })
+        });
+        out.push(await res.json());
+      }
+      return out;
+    });
+
+    for (const r of responses) {
+      expect(r.action).toBe('ignored');
+      expect(r.is_locked).toBe(false);
+    }
+
+    const serverState = await (await request.get('/_test/state')).json();
+    expect(serverState.violations).toHaveLength(0);
+  });
 });

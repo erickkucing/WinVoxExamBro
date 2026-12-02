@@ -8,6 +8,7 @@ using ExamBro.Core;
 using ExamBro.Core.Models;
 using ExamBro.Core.Navigation;
 using ExamBro.Core.Network;
+using ExamBro.Core.Security;
 using ExamBro.Core.Validation;
 using ExamBro.Exam.Services;
 using ExamBro.Exam.ViewModels;
@@ -36,6 +37,7 @@ public partial class ExamWindow : Window
     private ProcessMonitorService? _processMonitor;
     private ClipboardService? _clipboardService;
     private ScreenProtectionService? _screenProtection;
+    private DisplayKeepAwakeService? _keepAwakeService;
     private ViolationManager? _violationManager;
 
     private IntPtr _hwnd = IntPtr.Zero;
@@ -186,6 +188,10 @@ public partial class ExamWindow : Window
             });
         };
 
+        // Keep screen and system awake so idle handwritten essays never trigger sleep/lock false positives
+        _keepAwakeService = new DisplayKeepAwakeService(Dispatcher);
+        _keepAwakeService.Engage();
+
         // Kiosk lockdown (taskbar, policies) - skip if dev-safe
         if (!_isDevSafe && _config.Security.KioskMode)
         {
@@ -203,7 +209,6 @@ public partial class ExamWindow : Window
                 {
                     if (_isClosingCleanly) return;
                     _violationManager.RecordViolation(ViolationEventType.BlockedKey, desc);
-                    NotifyWebAntiCheatViolation("window_blur", $"Kombinasi tombol terlarang: {desc}");
                 });
             };
             _keyboardHook.ExitShortcutRequested += () =>
@@ -226,8 +231,8 @@ public partial class ExamWindow : Window
                 Dispatcher.BeginInvoke(() =>
                 {
                     if (_isClosingCleanly) return;
+                    Log.Warning("Desktop switch intercepted and neutralized preventively.");
                     _violationManager.RecordViolation(ViolationEventType.BlockedKey, "Kombinasi Ctrl + Alt + Delete (SAS Desktop Switch)");
-                    NotifyWebAntiCheatViolation("window_blur", "Kombinasi tombol terlarang: Ctrl + Alt + Delete");
                 });
             };
             _focusGuard.FocusLost += () =>
@@ -239,25 +244,23 @@ public partial class ExamWindow : Window
             _focusGuard.Start(_hwnd);
         }
 
-        // Background Process Scanner
+        // Background Process Scanner (preventive terminate + log only, never SEVERE_UNPIN)
         _processMonitor = new ProcessMonitorService(_config);
         _processMonitor.BlockedProcessDetected += (name, pid) =>
         {
             Dispatcher.BeginInvoke(() =>
             {
                 if (_isClosingCleanly) return;
-                _violationManager.RecordViolation(ViolationEventType.BlockedProcess, $"{name} (PID: {pid})");
-                NotifyWebAntiCheatSevereViolation($"Aplikasi terlarang terdeteksi di Windows: {name} (PID: {pid})");
+                Log.Warning("Preventively handled blacklisted process: {Name} (PID: {Pid})", name, pid);
             });
         };
         _processMonitor.Start();
 
-        // Clipboard Protection
+        // Clipboard Protection (preventive clear + log only, never web strike)
         _clipboardService = new ClipboardService(_config);
         _clipboardService.ClipboardViolationDetected += () =>
         {
             _violationManager.RecordViolation(ViolationEventType.ClipboardAttempt);
-            NotifyWebAntiCheatViolation("clipboard_action", "Akses clipboard sistem terdeteksi");
         };
         _clipboardService.Initialize(_hwnd);
 
@@ -913,13 +916,6 @@ public partial class ExamWindow : Window
         ExecuteWebScriptSafe(js);
     }
 
-    private void NotifyWebAntiCheatSevereViolation(string reason)
-    {
-        string reasonJson = System.Text.Json.JsonSerializer.Serialize(reason ?? string.Empty);
-        string js = $"if (typeof window.__cbtReportSevereViolation === 'function') {{ window.__cbtReportSevereViolation({reasonJson}); }}";
-        ExecuteWebScriptSafe(js);
-    }
-
     private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
     {
         _viewModel.CanGoBack = _config.Navigation.AllowBackForward && webView.CanGoBack;
@@ -1112,17 +1108,14 @@ public partial class ExamWindow : Window
         }
     }
 
-    private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
+    private bool ShouldSwallowWindowKey(KeyEventArgs e, Key realKey)
     {
-        // Multi-layer defense: suppress F10 and all Function keys (F1-F24) in WPF
-        Key realKey = e.Key == Key.System ? e.SystemKey : e.Key;
-        if (realKey == Key.F10 || (realKey >= Key.F1 && realKey <= Key.F24 && realKey != Key.F4 && (!_config.Security.AllowRefresh || realKey != Key.F5)))
+        if (realKey == Key.Apps || realKey == Key.Snapshot || realKey == Key.F10 ||
+            (realKey >= Key.F1 && realKey <= Key.F24 && realKey != Key.F4 && (!_config.Security.AllowRefresh || realKey != Key.F5)))
         {
-            e.Handled = true;
-            return;
+            return true;
         }
 
-        // Multi-layer defense: silently block copy/paste shortcuts when AllowCopyPaste is false
         if (!_config.Security.AllowCopyPaste)
         {
             bool isCtrl = Keyboard.Modifiers.HasFlag(ModifierKeys.Control);
@@ -1130,15 +1123,25 @@ public partial class ExamWindow : Window
 
             if (isCtrl && (e.Key == Key.C || e.Key == Key.V || e.Key == Key.X || e.Key == Key.Insert))
             {
-                e.Handled = true;
-                return;
+                return true;
             }
 
             if (isShift && e.Key == Key.Insert)
             {
-                e.Handled = true;
-                return;
+                return true;
             }
+        }
+
+        return false;
+    }
+
+    private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        Key realKey = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (ShouldSwallowWindowKey(e, realKey))
+        {
+            e.Handled = true;
+            return;
         }
 
         // Keyboard zoom shortcuts (Ctrl+Plus, Ctrl+Minus, Ctrl+0) when no overlay is active.
@@ -1177,27 +1180,9 @@ public partial class ExamWindow : Window
     private void OnWindowPreviewKeyUp(object sender, KeyEventArgs e)
     {
         Key realKey = e.Key == Key.System ? e.SystemKey : e.Key;
-        if (realKey == Key.F10 || (realKey >= Key.F1 && realKey <= Key.F24 && realKey != Key.F4 && (!_config.Security.AllowRefresh || realKey != Key.F5)))
+        if (ShouldSwallowWindowKey(e, realKey))
         {
             e.Handled = true;
-            return;
-        }
-
-        if (!_config.Security.AllowCopyPaste)
-        {
-            bool isCtrl = Keyboard.Modifiers.HasFlag(ModifierKeys.Control);
-            bool isShift = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
-
-            if (isCtrl && (e.Key == Key.C || e.Key == Key.V || e.Key == Key.X || e.Key == Key.Insert))
-            {
-                e.Handled = true;
-                return;
-            }
-
-            if (isShift && e.Key == Key.Insert)
-            {
-                e.Handled = true;
-            }
         }
     }
 
@@ -1205,7 +1190,6 @@ public partial class ExamWindow : Window
     private const int WM_ENDSESSION = 0x0016;
     private const int WM_DISPLAYCHANGE = 0x007E;
     private const int WM_SYSCOMMAND = 0x0112;
-    private const int SC_KEYMENU = 0xF100;
     private const int WM_APPCOMMAND = 0x0319;
     private const int WM_KEYDOWN_MSG = 0x0100;
     private const int WM_KEYUP_MSG = 0x0101;
@@ -1234,6 +1218,7 @@ public partial class ExamWindow : Window
                 _isClosingCleanly = true;
                 _focusGuard?.SetSuspended(true);
                 _keyboardHook?.SetSuspended(true);
+                try { _keepAwakeService?.Dispose(); } catch { }
                 try { _kioskLock?.Disengage(); } catch { }
             }
             return IntPtr.Zero;
@@ -1253,22 +1238,19 @@ public partial class ExamWindow : Window
             });
         }
 
-        // 1. Block SC_KEYMENU (system menu / menu bar activation from F10 or Alt)
-        if (msg == WM_SYSCOMMAND)
+        // 1. Block SC_KEYMENU (F10/Alt menu), SC_SCREENSAVE, and SC_MONITORPOWER during active exams
+        if (msg == WM_SYSCOMMAND && KioskAntiCheatPolicy.ShouldBlockSysCommand(wParam.ToInt32()))
         {
-            int command = wParam.ToInt32() & 0xFFF0;
-            if (command == SC_KEYMENU)
-            {
-                handled = true;
-                return IntPtr.Zero;
-            }
+            handled = true;
+            return IntPtr.Zero;
         }
 
-        // 2. Block F10 and Function keys (F1-F24) directly at window message level
+        // 2. Block F10, Function keys (F1-F24), Apps context-menu key (0x5D), and PrintScreen (0x2C) at window message level
         if (msg == WM_KEYDOWN_MSG || msg == WM_KEYUP_MSG || msg == WM_SYSKEYDOWN_MSG || msg == WM_SYSKEYUP_MSG)
         {
             int vk = wParam.ToInt32();
-            if (vk == 0x79 || (vk >= 0x70 && vk <= 0x87 && vk != 0x73 && (!_config.Security.AllowRefresh || vk != 0x74)))
+            if (vk == 0x5D || vk == 0x2C || vk == 0x79 ||
+                (vk >= 0x70 && vk <= 0x87 && vk != 0x73 && (!_config.Security.AllowRefresh || vk != 0x74)))
             {
                 handled = true;
                 return IntPtr.Zero;
@@ -1390,6 +1372,7 @@ public partial class ExamWindow : Window
         try { _processMonitor?.Dispose(); } catch (Exception ex) { Log.Error(ex, "ProcessMonitor disposal error"); }
         try { _clipboardService?.Dispose(); } catch (Exception ex) { Log.Error(ex, "ClipboardService disposal error"); }
         try { _screenProtection?.Dispose(); } catch (Exception ex) { Log.Error(ex, "ScreenProtection disposal error"); }
+        try { _keepAwakeService?.Dispose(); } catch (Exception ex) { Log.Error(ex, "DisplayKeepAwake disposal error"); }
         try { _kioskLock?.Dispose(); } catch (Exception ex) { Log.Error(ex, "KioskLock disposal error"); }
         try { _viewModel.PingService.PingUpdated -= OnPingStatusChanged; } catch { }
         try { _viewModel.Dispose(); } catch (Exception ex) { Log.Error(ex, "ViewModel disposal error"); }
