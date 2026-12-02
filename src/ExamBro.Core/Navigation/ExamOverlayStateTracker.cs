@@ -16,6 +16,13 @@ public sealed class ExamOverlayStateTracker
 
     public bool IsWebOverlayActive => ExitDialogOpen || WarningVisible || LockVisible || CompletionVisible;
 
+    /// <summary>
+    /// True only when WebView2 mouse and keyboard input must be disabled (modal proctor exit dialog
+    /// or active session lockout). Keeps WebView2 interactive on exam completion pages (/exam/finished/*)
+    /// so buttons like "Kembali ke Beranda Siswa" and web warning dismissals remain clickable.
+    /// </summary>
+    public bool ShouldDisableWebViewInput => ExitDialogOpen || LockVisible;
+
     public void SetExitDialogOpen(bool open)
     {
         ExitDialogOpen = open;

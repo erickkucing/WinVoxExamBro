@@ -665,4 +665,73 @@ public sealed class BrowserSecurityE2eTests
             throw;
         }
     }
+
+    [Fact]
+    public async Task E2E18_FinishedPage_BackToDashboardButtonRemainsClickableAndNavigates()
+    {
+        await using var server = await FakeCbtServer.StartAsync();
+        using var host = new ExamAppHost(preferDebug: true);
+
+        var cfg = ExamAppHost.CreateE2eConfig($"{server.BaseUrl}/exam/workspace/e2e-18", kioskMode: false, devSafeAllowedInRelease: true);
+        host.Configure(embeddedConfig: cfg);
+
+        try
+        {
+            host.Launch(devSafe: true, enableCdp: true);
+            await WaitForRequestAsync(server, "/exam/workspace/e2e-18", TimeSpan.FromSeconds(25));
+
+            await using var cdp = await CdpClient.ConnectAsync(host.CdpPort!.Value, TimeSpan.FromSeconds(20));
+
+            await cdp.NavigateAsync($"{server.BaseUrl}/exam/finished/e2e-18");
+            await WaitForRequestAsync(server, "/exam/finished/e2e-18", TimeSpan.FromSeconds(15));
+            await Task.Delay(500);
+
+            var mainWin = await host.WaitForMainWindowAsync(TimeSpan.FromSeconds(10));
+            var webViewEl = mainWin.FindFirstDescendant(cf => cf.ByAutomationId("webView"));
+            Assert.NotNull(webViewEl);
+            Assert.True(webViewEl!.IsEnabled, "WebView2 remained disabled on /exam/finished/*, blocking 'Kembali ke Beranda Siswa'.");
+
+            var rectRes = await cdp.EvaluateAsync("""
+                JSON.stringify((function () {
+                  var btn = document.getElementById('btn-back-dashboard');
+                  var r = btn.getBoundingClientRect();
+                  return {
+                    left: r.left,
+                    top: r.top,
+                    width: r.width,
+                    height: r.height,
+                    dpr: window.devicePixelRatio || 1
+                  };
+                })())
+                """);
+
+            string? rectJson = UnwrapCdpString(rectRes);
+            Assert.False(string.IsNullOrWhiteSpace(rectJson), "Failed to read #btn-back-dashboard coordinates.");
+
+            using var rectDoc = JsonDocument.Parse(rectJson!);
+            var rr = rectDoc.RootElement;
+            double dpr = rr.GetProperty("dpr").GetDouble();
+            double cx = (rr.GetProperty("left").GetDouble() + rr.GetProperty("width").GetDouble() / 2.0) * dpr;
+            double cy = (rr.GetProperty("top").GetDouble() + rr.GetProperty("height").GetDouble() / 2.0) * dpr;
+
+            var webBounds = webViewEl.BoundingRectangle;
+            var clickPoint = new System.Drawing.Point((int)(webBounds.Left + cx), (int)(webBounds.Top + cy));
+            FlaUI.Core.Input.Mouse.Click(clickPoint);
+
+            await WaitForRequestAsync(server, "/siswa/dashboard", TimeSpan.FromSeconds(15));
+            await Task.Delay(400);
+
+            var headingRes = await cdp.EvaluateAsync("document.getElementById('dashboard-heading')?.textContent || ''");
+            Assert.Equal("Beranda Siswa", UnwrapCdpString(headingRes));
+
+            var completionOverlay = mainWin.FindFirstDescendant(cf => cf.ByAutomationId("completionOverlay"));
+            Assert.True(completionOverlay == null || completionOverlay.IsOffscreen,
+                "CompletionOverlay remained visible after navigating to /siswa/dashboard.");
+        }
+        catch
+        {
+            ExamAppHost.CaptureFailureScreenshot("E2E18_FinishedBackToDashboard");
+            throw;
+        }
+    }
 }

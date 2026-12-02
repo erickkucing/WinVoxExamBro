@@ -209,6 +209,7 @@ public sealed class FakeCbtServer : IAsyncDisposable
                 $$"""
                 <!doctype html><html><body>
                   <h1 id="finished-banner">Ujian {{id}} Selesai</h1>
+                  <a id="btn-back-dashboard" href="/siswa/dashboard">Kembali ke Beranda Siswa</a>
                   <script>
                     if (window.LouisVoxExamApp && typeof window.LouisVoxExamApp.onExamFinished === 'function') {
                       window.LouisVoxExamApp.onExamFinished();
@@ -218,6 +219,14 @@ public sealed class FakeCbtServer : IAsyncDisposable
                 """,
                 "text/html");
         });
+
+        app.MapGet("/siswa/dashboard", () => Results.Content(
+            """
+            <!doctype html><html><body>
+              <h1 id="dashboard-heading">Beranda Siswa</h1>
+            </body></html>
+            """,
+            "text/html"));
 
         static async Task<string> ReadRequestBody(HttpRequest req)
         {

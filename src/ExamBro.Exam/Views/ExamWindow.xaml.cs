@@ -823,13 +823,14 @@ public partial class ExamWindow : Window
     private void SyncWebOverlayActive()
     {
         bool isOverlayActive = _overlayTracker.IsWebOverlayActive;
+        bool disableWebInput = _overlayTracker.ShouldDisableWebViewInput;
         RunOnUiThread(() =>
         {
             if (webView != null)
             {
-                // Disable WebView2 hit-testing and keyboard Tab entry while an opaque overlay or ExitDialog is active,
-                // without ever altering topToolbar.IsEnabled, topToolbar.Visibility, or webView.Visibility.
-                webView.IsEnabled = !isOverlayActive;
+                // Disable WebView2 input only for modal ExitDialog or active Lockout so /exam/finished/*
+                // ("Kembali ke Beranda Siswa") and web warning dialogs stay clickable, without altering topToolbar.
+                webView.IsEnabled = !disableWebInput;
             }
             SetWebOverlayActive(isOverlayActive);
         });
@@ -1144,8 +1145,8 @@ public partial class ExamWindow : Window
             return;
         }
 
-        // Keyboard zoom shortcuts (Ctrl+Plus, Ctrl+Minus, Ctrl+0) when no overlay is active.
-        if (!_overlayTracker.IsWebOverlayActive &&
+        // Keyboard zoom shortcuts (Ctrl+Plus, Ctrl+Minus, Ctrl+0) when WebView input is active.
+        if (!_overlayTracker.ShouldDisableWebViewInput &&
             Keyboard.Modifiers.HasFlag(ModifierKeys.Control) &&
             !Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))
         {

@@ -111,6 +111,53 @@ public class OverlayAndUiInvariantsTests
     }
 
     [Fact]
+    public void OverlayStateTracker_ShouldDisableWebViewInput_KeepsWebViewInteractiveOnFinishedAndWarningScreens()
+    {
+        var tracker = new ExamOverlayStateTracker();
+        const string exitPattern = "*/exam/finished/*";
+
+        Assert.False(tracker.ShouldDisableWebViewInput);
+
+        // Finished page sets CompletionVisible + IsWebOverlayActive, but MUST NOT disable WebView input
+        tracker.OnNavigationCompleted("http://192.168.70.9/exam/finished/abc", isSuccess: true, exitPattern);
+        tracker.OnCbtFinished();
+        tracker.OnWindowCloseRequested();
+        Assert.True(tracker.CompletionVisible);
+        Assert.True(tracker.IsWebOverlayActive);
+        Assert.False(tracker.ShouldDisableWebViewInput);
+
+        // Navigating back to dashboard clears CompletionVisible and keeps WebView interactive
+        tracker.OnNavigationStarting("http://192.168.70.9/siswa/dashboard", exitPattern);
+        tracker.OnNavigationCompleted("http://192.168.70.9/siswa/dashboard", isSuccess: true, exitPattern);
+        Assert.False(tracker.CompletionVisible);
+        Assert.False(tracker.IsWebOverlayActive);
+        Assert.False(tracker.ShouldDisableWebViewInput);
+
+        // Warning state keeps web dismissal buttons interactive
+        tracker.SetWarningVisible(true);
+        Assert.True(tracker.IsWebOverlayActive);
+        Assert.False(tracker.ShouldDisableWebViewInput);
+        tracker.SetWarningVisible(false);
+        Assert.False(tracker.ShouldDisableWebViewInput);
+
+        // ExitDialog disables WebView input while open
+        tracker.SetExitDialogOpen(true);
+        Assert.True(tracker.ShouldDisableWebViewInput);
+        tracker.SetExitDialogOpen(false);
+        Assert.False(tracker.ShouldDisableWebViewInput);
+
+        // Lockout disables WebView input, including when ExitDialog overlaps and cancels
+        tracker.SetLockVisible(true);
+        Assert.True(tracker.ShouldDisableWebViewInput);
+        tracker.SetExitDialogOpen(true);
+        Assert.True(tracker.ShouldDisableWebViewInput);
+        tracker.SetExitDialogOpen(false);
+        Assert.True(tracker.ShouldDisableWebViewInput);
+        tracker.SetLockVisible(false);
+        Assert.False(tracker.ShouldDisableWebViewInput);
+    }
+
+    [Fact]
     public void PasswordVerifier_HandlesProctorAdminAndUnconfiguredFallbackCorrectly()
     {
         var cfg = ExamConfig.CreateDefault();
@@ -280,7 +327,9 @@ public class OverlayAndUiInvariantsTests
             @"private\s+void\s+SyncWebOverlayActive\s*\(\s*\)\s*\{[\s\S]*?\n\s{4}\}");
         Assert.True(syncMethodMatch.Success, "SyncWebOverlayActive() method not found in ExamWindow.xaml.cs.");
         string syncBodyCode = Regex.Replace(syncMethodMatch.Value, @"(?m)^\s*//.*$", string.Empty);
-        Assert.Contains("webView.IsEnabled = !isOverlayActive;", syncBodyCode);
+        Assert.Contains("ShouldDisableWebViewInput", syncBodyCode);
+        Assert.Contains("webView.IsEnabled = !disableWebInput;", syncBodyCode);
+        Assert.DoesNotContain("webView.IsEnabled = !isOverlayActive;", syncBodyCode);
         Assert.DoesNotContain("topToolbar.IsEnabled", syncBodyCode);
         Assert.DoesNotContain("topToolbar.Visibility", syncBodyCode);
     }
